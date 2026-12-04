@@ -37,9 +37,10 @@ import re
 from typing import List, Optional, Sequence, Tuple
 
 from metadata.parse_tools import CCPPError, open_if_changed
+from metadata.parse_tools import GENERATED_MAX_COLUMNS
 
-# What capgen wraps its *own* output to.
-GENERATED_MAX_COLUMNS = 120
+## What capgen wraps its *own* output to.
+#GENERATED_MAX_COLUMNS = 120
 
 # Continuation indent, in spaces added to the statement's own indent.
 _USE_CONT_INDENT = 2
