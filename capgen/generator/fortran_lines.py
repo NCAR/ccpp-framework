@@ -1,21 +1,13 @@
 """Line-length wrapping for generated Fortran.
 
 Free-form Fortran ends at column 132 (``FREE_FORM_MAX_COLUMNS``) and capgen
-holds the Fortran it *reads* to that limit (``doc/followups.md`` FU-038).  It
-has to hold the Fortran it *writes* to a limit too, and until this module
-existed it did not: the generated caps carried 58 over-long lines and the
-end-to-end harness compiled them only because it passed gfortran's
-``-ffree-line-length-none`` -- the very ambiguity the input rule removes.
-
-The limit used here is the stricter :data:`GENERATED_MAX_COLUMNS`, 120, which
-is the ``ColumnLimit`` in this repository's ``.codee-format``.  Nothing else
-of that format is implemented: matching it in full is a separate project and
-waits on a revisit of the Codee style for ccpp-framework (FU-005).  Wrapping
-to its column limit now simply keeps the caps from being the thing such a
-pass would have to reflow.
+holds the Fortran it *reads* to that limit. It has to hold the Fortran it
+*writes* to a limit too, because the framework cannot rely on compiler flags
+such as ``-ffree-line-length-none``. The limit used here is the stricter
+:data:`GENERATED_MAX_COLUMNS`, 120.
 
 Every cap writer goes through :func:`write_fortran` rather than calling
-``open_if_changed`` itself.  :func:`wrap_fortran_lines` is a pure pass over
+``open_if_changed`` itself. :func:`wrap_fortran_lines` is a pure pass over
 the finished line list, so a line already within the limit is emitted
 unchanged and wrapping shows up in generated output only where a line would
 have overrun.
@@ -23,28 +15,21 @@ have overrun.
 Four ways to break a line, tried in this order:
 
 1. A logical ``if (<cond>) <stmt>`` breaks after the condition -- the one
-   structural break the statement has.  Tried first so the action's commas
-   are not packed onto the condition's line.
+   structural break the statement has.
 2. ``use <module>, only: <symbols>`` breaks after ``only:``, one symbol per
-   continuation line.  This is the form ``host_cap`` already emits for its
-   own long import lists, and the one ``.codee-format`` asks for.
+   continuation line. This is the form ``host_cap`` already emits for its
+   own long import lists.
 3. Any other statement breaks after the commas that lie outside a character
-   literal, packing as many items per line as fit.  A comma break is legal
+   literal, packing as many items per line as fit. A comma break is legal
    at any parenthesis depth, so one over-long actual argument wraps the
    same way a long argument list does.
 4. A piece with no comma to break on but with a character literal across
-   the limit -- a generated ``errmsg`` is the case that matters -- continues
-   the literal itself: the line ends with ``&`` and the next resumes with
-   ``&`` immediately before the rest of the text.  Blanks *before* that
-   leading ``&`` are not part of the literal, so the message is unchanged.
+   the limit -- for example an ``errmsg`` -- continues the literal itself.
 
-A trailing comment moves onto its own line above the statement: ``&`` inside
-a comment is just another comment character, so a comment cannot be
-continued.
+A trailing comment moves onto its own line above the statement.
 
-A line none of that can break is a generator bug rather than something to
-emit and hope about, so :func:`wrap_fortran_lines` raises ``CCPPError``
-naming the file and what it could not break.
+A line none of that can break is a generator, so :func:`wrap_fortran_lines`
+raises ``CCPPError`` naming the file and what it could not break.
 """
 
 import logging
@@ -53,22 +38,14 @@ from typing import List, Optional, Sequence, Tuple
 
 from metadata.parse_tools import CCPPError, open_if_changed
 
-# What capgen wraps its *own* output to.  Free-form Fortran ends at 132
-# (``FREE_FORM_MAX_COLUMNS``, which is what the validator checks on input),
-# but `.codee-format` sets ``ColumnLimit: 120`` for this repository, so
-# generated code is held to the stricter of the two: a cap that is already
-# inside 120 columns cannot be the thing a Codee pass has to reflow.  The
-# rest of that format is a separate project -- see ``doc/followups.md``
-# FU-005.
+# What capgen wraps its *own* output to.
 GENERATED_MAX_COLUMNS = 120
 
-# Continuation indent, in spaces added to the statement's own indent.  An
-# import list lines up two in, matching the host cap's existing long-import
-# form; everything else lines up four in, matching the generated call sites.
+# Continuation indent, in spaces added to the statement's own indent.
 _USE_CONT_INDENT = 2
 _CODE_CONT_INDENT = 4
 
-# ``, only:`` with any spacing.  Resolved with the *last* match in the
+# ``, only:`` with any spacing. Resolved with the *last* match in the
 # statement so ``use, intrinsic :: <mod>, only: ...`` splits at the import
 # list and not at the ``intrinsic`` attribute.
 _ONLY_RE = re.compile(r',[ \t]*only[ \t]*:[ \t]*', re.IGNORECASE)
@@ -217,7 +194,7 @@ def _split_comment(line: str) -> Tuple[str, str]:
         if quote is not None:
             if char == quote:
                 if line[idx + 1:idx + 2] == quote:
-                    idx += 2        # doubled delimiter inside the literal
+                    idx += 2  # doubled delimiter inside the literal
                     continue
                 quote = None
         elif char in ("'", '"'):
@@ -253,11 +230,6 @@ def _wrap_code(
     path: Optional[str],
 ) -> List[str]:
     """Return the finished continuation lines for one statement."""
-    # A logical ``if`` breaks after its condition, which is the one
-    # structural break such a statement has.  Tried first, because the
-    # action half often carries commas that would otherwise be packed into
-    # the condition's line.  Skipped when the condition alone is the part
-    # that does not fit, so the comma path can break inside it.
     logical_if = _logical_if_split(code)
     if logical_if is not None and len(logical_if[0]) + 2 <= limit:
         condition, action = logical_if
@@ -284,9 +256,6 @@ def _wrap_code(
 
 def _logical_if_split(code: str) -> Optional[Tuple[str, str]]:
     """Split ``if (<cond>) <stmt>`` into its condition and its action.
-
-    Returns ``None`` for anything else, including a block ``if ... then``,
-    whose body is already on its own lines.
 
     Examples
     --------
@@ -380,11 +349,7 @@ def _pack(
     chunks: Sequence[str],
     budget: int,
 ) -> List[Tuple[str, bool]]:
-    """Greedily fill lines of at most *budget* columns with *chunks*.
-
-    The first chunk carries the statement's own indent, so only the
-    continuation rows are prefixed with *cont*.
-    """
+    """Greedily fill lines of at most *budget* columns with *chunks*."""
     rows: List[Tuple[str, bool]] = []
     current = ''
     placed = False
@@ -410,8 +375,7 @@ def _split_literals(
     out: List[Tuple[str, bool]] = []
     for text, tight in rows:
         # A row ending in a tight ``&`` needs one column for it; one that
-        # takes a ``' &'`` needs two.  Charge two throughout: it is the
-        # safe side and costs at most one column of fill.
+        # takes a ``' &'`` needs two. Assume two throughout.
         if len(text) <= limit - 2:
             out.append((text, tight))
         else:
@@ -448,7 +412,6 @@ def _literal_rows(
         if len(lead) + len(content) + len(trailer) <= limit - 2:
             rows.append((lead + content + trailer, tight))
             return rows
-        # One column goes to the tight ``&`` that continues the literal.
         room = limit - 1 - len(lead)
         cut = _atom_boundary(content, min(room, len(content) - 1), quote)
         if cut < 1:
@@ -504,8 +467,7 @@ def _atom_boundary(content: str, cut: int, quote: str) -> int:
 
     A doubled delimiter (``''`` inside a ``'``-quoted literal) is one
     character of content and must not be split down the middle.  A split
-    straight after a blank is preferred, so a continued message breaks
-    between words rather than mid-word.
+    straight after a blank is preferred.
 
     Examples
     --------
@@ -540,8 +502,7 @@ def _add_continuations(
     for index, (text, tight) in enumerate(rows):
         last = index == len(rows) - 1
         if tight:
-            # The literal is still open: the ``&`` has to hug the text,
-            # because a blank before it would join the literal.
+            # The literal is still open: the ``&`` has to hug the text.
             out.append(text if text.endswith('&') else text + '&')
         elif last and not trailing_amp:
             out.append(text)
