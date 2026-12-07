@@ -178,7 +178,7 @@ class TestShortLinesUntouched(unittest.TestCase):
 
 
 class TestEveryLineFits(unittest.TestCase):
-    """Each shape the generator actually emits comes back inside 132."""
+    """Each shape the generator actually emits comes back inside 120."""
 
     def _check(self, line):
         wrapped = wrap_fortran_lines([line])
