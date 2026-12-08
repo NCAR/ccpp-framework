@@ -1,0 +1,79 @@
+[ccpp-table-properties]
+  name = fill_workspace
+  type = scheme
+  dependencies =
+
+[ccpp-arg-table]
+  name = fill_workspace_init
+  type = scheme
+[nw]
+  standard_name = init_workspace_dimension
+  long_name = workspace size, set by a scheme in the init phase
+  units = count
+  dimensions = ()
+  type = integer
+  intent = in
+[work_init]
+  standard_name = init_sized_field
+  long_name = suite-owned array sized and filled in the init phase
+  units = 1
+  dimensions = (init_workspace_dimension)
+  type = real
+  kind = kind_phys
+  intent = out
+[errmsg]
+  standard_name = ccpp_error_message
+  long_name = error message for error handling in CCPP
+  units = none
+  dimensions = ()
+  type = character
+  kind = len=*
+  intent = out
+[errflg]
+  standard_name = ccpp_error_code
+  long_name = error code for error handling in CCPP
+  units = 1
+  dimensions = ()
+  type = integer
+  intent = out
+
+[ccpp-arg-table]
+  name = fill_workspace_run
+  type = scheme
+[nw]
+  standard_name = init_workspace_dimension
+  long_name = workspace size, set by a scheme in the init phase
+  units = count
+  dimensions = ()
+  type = integer
+  intent = in
+[nlev]
+  standard_name = vertical_layer_dimension
+  long_name = number of vertical layers
+  units = count
+  dimensions = ()
+  type = integer
+  intent = in
+[work_run]
+  standard_name = init_sized_run_field
+  long_name = suite-owned array sized in the init phase, first used in run
+  units = 1
+  dimensions = (vertical_layer_dimension, init_workspace_dimension)
+  type = real
+  kind = kind_phys
+  intent = out
+[errmsg]
+  standard_name = ccpp_error_message
+  long_name = error message for error handling in CCPP
+  units = none
+  dimensions = ()
+  type = character
+  kind = len=*
+  intent = out
+[errflg]
+  standard_name = ccpp_error_code
+  long_name = error code for error handling in CCPP
+  units = 1
+  dimensions = ()
+  type = integer
+  intent = out

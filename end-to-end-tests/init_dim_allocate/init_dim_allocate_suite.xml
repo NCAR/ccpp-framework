@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<suite name="init_dim_allocate_suite" version="2.0">
+  <group name="producer_group">
+    <scheme>size_workspace</scheme>
+    <scheme>fill_workspace</scheme>
+  </group>
+  <group name="consumer_group">
+    <scheme>use_workspace</scheme>
+  </group>
+</suite>

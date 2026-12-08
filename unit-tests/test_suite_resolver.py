@@ -36,6 +36,7 @@ from generator.suite_resolver import (
     resolve_suite,
     iter_phase_calls,
     validate_init_dimensions,
+    plan_lazy_allocations,
     SuiteVar,
     ResolvedArg,
     ResolvedCall,
@@ -54,6 +55,8 @@ from generator.group_cap import (
     _transform_comment,
     _log_one_transform,
     _emit_one_call,
+    _emit_phase_items,
+    _lazy_alloc_lines,
     write_group_cap,
 )
 
@@ -5606,69 +5609,294 @@ class TestDimDDTComponentResolution(unittest.TestCase):
 ########################################################################
 
 ########################################################################
-# validate_init_dimensions: a non-allocatable suite var dimensioned by a
-# scheme-updated-after-register quantity must be allocatable.
+# validate_init_dimensions: host/register dim -> eager; init -> lazy;
+# after init -> error.
 ########################################################################
 
+def _vid_arg(std, intent='in'):
+    return types.SimpleNamespace(standard_name=std, intent=intent)
+
+
+def _vid_call(scheme, phase, args):
+    """args: [(std, intent), ...]"""
+    return ResolvedCall(scheme_name=scheme, phase=phase,
+                        args=[_vid_arg(s, i) for s, i in args])
+
+
+def _vid_sr(groups, suite_vars, suite_init_call=None, suite_final_call=None):
+    """groups: [{phase: [(scheme, [(std, intent)])]}] in SDF order;
+    suite_vars: [(std, allocatable, dims)]."""
+    grps = []
+    for phases in groups:
+        pc = {phase: [_vid_call(sch, phase, args) for sch, args in calls]
+              for phase, calls in phases.items()}
+        grps.append(types.SimpleNamespace(phase_calls=pc))
+    svs = {s: types.SimpleNamespace(standard_name=s, allocatable=a,
+                                    dimensions=d, lazy_alloc=False)
+           for s, a, d in suite_vars}
+    return types.SimpleNamespace(groups=grps, suite_vars=svs,
+                                 suite_init_call=suite_init_call,
+                                 suite_final_call=suite_final_call)
+
+
+_VID_VARS = [('mydim', False, []), ('myarr', False, ['mydim'])]
+
+
 class TestValidateInitDimensions(unittest.TestCase):
-    """Reject a non-allocatable suite var whose dimension is written by a
-    scheme in a phase after register (capgen can't size it at init).
-    Regression for the rrtmgp pint_day OOM."""
+    """rrtmgp pint_day OOM regression, plus lazy allocation."""
 
-    @staticmethod
-    def _arg(std, intent):
-        return types.SimpleNamespace(standard_name=std, intent=intent)
+    def _lazy(self, sr):
+        validate_init_dimensions(sr)
+        return sr.suite_vars['myarr'].lazy_alloc
 
-    @classmethod
-    def _sr(cls, phase_writes, suite_vars):
-        # phase_writes: {phase: [(std, intent), ...]}; suite_vars: [(std, alloc, dims)]
-        calls = []
-        pc = {}
-        for phase, writes in phase_writes.items():
-            pc[phase] = [ResolvedCall(scheme_name='s', phase=phase,
-                                      args=[cls._arg(s, i) for s, i in writes])]
-        grp = types.SimpleNamespace(phase_calls=pc)
-        svs = {s: types.SimpleNamespace(standard_name=s, allocatable=a, dimensions=d)
-               for s, a, d in suite_vars}
-        return types.SimpleNamespace(groups=[grp], suite_vars=svs)
+    # ---- written after init: error ----
 
     def test_late_written_dim_nonalloc_raises(self):
-        sr = self._sr(
-            {'timestep_init': [('mydim', 'out')], 'run': [('myarr', 'out')]},
-            [('mydim', False, []), ('myarr', False, ['mydim'])],
-        )
-        with self.assertRaisesRegex(CCPPError, "myarr.*mydim|allocatable"):
+        for phase in ('timestep_init', 'run', 'timestep_final', 'final'):
+            with self.subTest(phase=phase):
+                phases = {'init': [('p', [('myarr', 'out')])]}
+                phases.setdefault(phase, []).append(('w', [('mydim', 'out')]))
+                sr = _vid_sr([phases], _VID_VARS)
+                with self.assertRaisesRegex(CCPPError, "'myarr'.*'mydim'.*'w'.*'{}'".format(phase)):
+                    validate_init_dimensions(sr)
+
+    def test_init_and_late_write_raises(self):
+        # Set in init, changed in run.
+        sr = _vid_sr([{'init': [('a', [('mydim', 'out')])],
+                       'run': [('b', [('mydim', 'inout'), ('myarr', 'out')])]}],
+                     _VID_VARS)
+        with self.assertRaisesRegex(CCPPError, 'allocatable'):
             validate_init_dimensions(sr)
 
-    def test_register_written_dim_ok(self):
-        sr = self._sr(
-            {'register': [('mydim', 'out')], 'run': [('myarr', 'out')]},
-            [('mydim', False, []), ('myarr', False, ['mydim'])],
-        )
-        validate_init_dimensions(sr)  # no raise
-
-    def test_allocatable_var_skipped(self):
-        sr = self._sr(
-            {'timestep_init': [('mydim', 'out')], 'run': [('myarr', 'out')]},
-            [('mydim', False, []), ('myarr', True, ['mydim'])],
-        )
-        validate_init_dimensions(sr)  # allocatable -> not capgen's to size
-
-    def test_host_static_dim_ok(self):
-        # 'hostdim' is never written by a scheme -> assumed available at init.
-        sr = self._sr(
-            {'run': [('myarr', 'out')]},
-            [('myarr', False, ['hostdim'])],
-        )
-        validate_init_dimensions(sr)  # no raise
+    def test_suite_final_hook_write_raises(self):
+        sr = _vid_sr([{'run': [('p', [('myarr', 'out')])]}], _VID_VARS,
+                     suite_final_call=_vid_call('fin', 'final', [('mydim', 'out')]))
+        with self.assertRaisesRegex(CCPPError, "'fin'"):
+            validate_init_dimensions(sr)
 
     def test_range_dimension_token_checked(self):
-        sr = self._sr(
-            {'timestep_init': [('mydim', 'inout')], 'run': [('myarr', 'out')]},
-            [('mydim', False, []), ('myarr', False, ['ccpp_constant_one:mydim'])],
-        )
+        sr = _vid_sr([{'timestep_init': [('w', [('mydim', 'inout')])],
+                       'run': [('p', [('myarr', 'out')])]}],
+                     [('mydim', False, []),
+                      ('myarr', False, ['ccpp_constant_one:mydim'])])
         with self.assertRaises(CCPPError):
             validate_init_dimensions(sr)
+
+    # ---- eager ----
+
+    def test_register_written_dim_eager(self):
+        sr = _vid_sr([{'register': [('r', [('mydim', 'out')])],
+                       'run': [('p', [('myarr', 'out')])]}], _VID_VARS)
+        self.assertFalse(self._lazy(sr))
+
+    def test_host_static_dim_eager(self):
+        # 'hostdim' is never written by a scheme -> assumed available at init.
+        sr = _vid_sr([{'run': [('p', [('myarr', 'out')])]}],
+                     [('myarr', False, ['hostdim'])])
+        self.assertFalse(self._lazy(sr))
+
+    def test_allocatable_var_skipped(self):
+        sr = _vid_sr([{'timestep_init': [('w', [('mydim', 'out')])],
+                       'run': [('p', [('myarr', 'out')])]}],
+                     [('mydim', False, []), ('myarr', True, ['mydim'])])
+        self.assertFalse(self._lazy(sr))
+
+    # ---- lazy ----
+
+    def test_init_dim_used_only_after_init_is_lazy(self):
+        sr = _vid_sr([{'init': [('w', [('mydim', 'out')])],
+                       'run': [('p', [('myarr', 'out')])],
+                       'final': [('c', [('myarr', 'in')])]}], _VID_VARS)
+        self.assertTrue(self._lazy(sr))
+        self.assertFalse(sr.suite_vars['mydim'].lazy_alloc)  # scalar
+
+    def test_init_dim_used_later_in_init_is_lazy(self):
+        sr = _vid_sr([{'init': [('w', [('mydim', 'out')]),
+                                ('p', [('mydim', 'in'), ('myarr', 'out')])]}],
+                     _VID_VARS)
+        self.assertTrue(self._lazy(sr))
+
+    def test_host_dim_rewritten_in_init_is_lazy(self):
+        sr = _vid_sr([{'init': [('w', [('hostdim', 'inout')])],
+                       'run': [('p', [('myarr', 'out')])]}],
+                     [('myarr', False, ['ccpp_constant_one:hostdim'])])
+        self.assertTrue(self._lazy(sr))
+
+    def test_init_dim_written_by_earlier_group_is_lazy(self):
+        sr = _vid_sr([{'init': [('w', [('mydim', 'out')])]},
+                      {'init': [('p', [('myarr', 'out')])]}], _VID_VARS)
+        self.assertTrue(self._lazy(sr))
+
+    def test_suite_init_hook_dim_is_lazy(self):
+        # The suite <init> hook runs first.
+        sr = _vid_sr([{'init': [('p', [('myarr', 'out')])]}], _VID_VARS,
+                     suite_init_call=_vid_call('hook', 'init', [('mydim', 'out')]))
+        self.assertTrue(self._lazy(sr))
+
+    # ---- lazy, but size not final at first use: error ----
+
+    def test_same_call_writes_dim_and_var_raises(self):
+        sr = _vid_sr([{'init': [('w', [('mydim', 'out'), ('myarr', 'out')])]}],
+                     _VID_VARS)
+        with self.assertRaisesRegex(CCPPError, "'w' writes 'mydim' at or after"):
+            validate_init_dimensions(sr)
+
+    def test_use_before_dim_rewrite_raises(self):
+        sr = _vid_sr([{'init': [('w1', [('mydim', 'out')]),
+                                ('p', [('myarr', 'out')]),
+                                ('w2', [('mydim', 'inout')])]}], _VID_VARS)
+        with self.assertRaisesRegex(CCPPError, "'w2'.*'p'"):
+            validate_init_dimensions(sr)
+
+    def test_use_in_earlier_group_raises(self):
+        sr = _vid_sr([{'init': [('p', [('hostdim', 'in'), ('myarr', 'out')])]},
+                      {'init': [('w', [('hostdim', 'inout')])]}],
+                     [('myarr', False, ['hostdim'])])
+        with self.assertRaisesRegex(CCPPError, "'w'.*'p'"):
+            validate_init_dimensions(sr)
+
+    def test_reference_in_register_raises(self):
+        sr = _vid_sr([{'register': [('r', [('myarr', 'out')])],
+                       'init': [('w', [('hostdim', 'inout')])]}],
+                     [('myarr', False, ['hostdim'])])
+        with self.assertRaisesRegex(CCPPError, "'r'.*register"):
+            validate_init_dimensions(sr)
+
+    def test_reference_in_suite_hook_raises(self):
+        for kw, phase in (('suite_init_call', 'init'),
+                          ('suite_final_call', 'final')):
+            with self.subTest(hook=kw):
+                hook = _vid_call('hook', phase, [('myarr', 'in')])
+                sr = _vid_sr([{'init': [('w', [('mydim', 'out')]),
+                                        ('p', [('myarr', 'out')])]}],
+                             _VID_VARS, **{kw: hook})
+                with self.assertRaisesRegex(CCPPError, "'hook'.*suite-level"):
+                    validate_init_dimensions(sr)
+
+
+class TestPlanLazyAllocations(unittest.TestCase):
+    """Bounds and USEs for a lazy suite var."""
+
+    @staticmethod
+    def _host(local, module='host_mod', control=False):
+        return types.SimpleNamespace(local_name=local, access_path=local,
+                                     local_subscript=[], module_name=module,
+                                     is_control=control)
+
+    @staticmethod
+    def _sv(std, local, dims, lazy=False):
+        return SuiteVar(standard_name=std, local_name=local, type_='real',
+                        kind='kind_phys', units='1', dimensions=dims,
+                        source_scheme='s', source_phase='init',
+                        suite_module_name='ccpp_s_data', inst_access='(inst)',
+                        lazy_alloc=lazy)
+
+    def test_bounds_and_uses(self):
+        svs = {
+            'nw': self._sv('nw', 'nw', []),
+            'arr': self._sv('arr', 'arr',
+                            ['nlev', 'ccpp_constant_one:nw', '0:nw'], lazy=True),
+            'eager': self._sv('eager', 'eager', ['nlev']),
+        }
+        host = {'nlev': self._host('nlev')}
+        sr = types.SimpleNamespace(suite_vars=svs)
+        plan_lazy_allocations(sr, host)
+        self.assertEqual(svs['arr'].lazy_alloc_bounds,
+                         ['nlev', 'ccpp_suite_data(inst)%nw',
+                          '0:ccpp_suite_data(inst)%nw'])
+        self.assertEqual(svs['arr'].lazy_alloc_uses,
+                         {'host_mod': {'nlev'}, 'ccpp_s_data': {'ccpp_suite_data'}})
+        self.assertEqual(svs['eager'].lazy_alloc_bounds, [])
+
+    def test_constituent_count_bound(self):
+        svs = {'arr': self._sv('arr', 'arr', ['number_of_ccpp_constituents'],
+                               lazy=True)}
+        plan_lazy_allocations(types.SimpleNamespace(suite_vars=svs), {})
+        self.assertEqual(svs['arr'].lazy_alloc_bounds,
+                         ['ccpp_model_constituents_obj(inst)%num_layer_vars'])
+        self.assertIn('ccpp_host_constituents', svs['arr'].lazy_alloc_uses)
+
+    def test_control_dim_raises(self):
+        svs = {'arr': self._sv('arr', 'arr', ['ncol'], lazy=True)}
+        host = {'ncol': self._host('ncol', module=None, control=True)}
+        with self.assertRaisesRegex(CCPPError, 'control variable'):
+            plan_lazy_allocations(types.SimpleNamespace(suite_vars=svs), host)
+
+    def test_unresolvable_dim_raises(self):
+        svs = {'arr': self._sv('arr', 'arr', ['nowhere'], lazy=True)}
+        with self.assertRaisesRegex(CCPPError, "'nowhere'"):
+            plan_lazy_allocations(types.SimpleNamespace(suite_vars=svs), {})
+
+
+class TestLazyAllocEmission(unittest.TestCase):
+    """Guarded allocate emitted by the group cap."""
+
+    @staticmethod
+    def _call(scheme, suite_vars):
+        args = [types.SimpleNamespace(suite_var=sv) for sv in suite_vars]
+        return ResolvedCall(scheme_name=scheme, phase='run', args=args)
+
+    @staticmethod
+    def _sv(local, bounds, lazy=True):
+        return SuiteVar(standard_name=local, local_name=local, type_='real',
+                        kind='', units='1', dimensions=['d'] * len(bounds),
+                        source_scheme='s', source_phase='init',
+                        inst_access='(inst)', lazy_alloc=lazy,
+                        lazy_alloc_bounds=bounds)
+
+    def test_guard_lines(self):
+        lines = _lazy_alloc_lines(
+            self._call('a', [self._sv('x', ['nlev', 'ccpp_suite_data(inst)%nw']),
+                             self._sv('y', ['n'], lazy=False)]), '  ')
+        self.assertEqual(lines[1:], [
+            '  if (.not. allocated(ccpp_suite_data(inst)%x)) then',
+            '    allocate(ccpp_suite_data(inst)%x(nlev, ccpp_suite_data(inst)%nw))',
+            '  end if',
+        ])
+
+    def test_long_allocate_is_continued(self):
+        long_bound = 'ccpp_suite_data(inst)%' + 'n' * 60
+        lines = _lazy_alloc_lines(
+            self._call('a', [self._sv('x', [long_bound, long_bound])]), '    ')
+        self.assertTrue(all(len(l) <= 132 for l in lines), lines)
+        self.assertTrue(lines[2].endswith('( &'))
+        self.assertTrue(lines[-2].endswith('))'))
+
+    def test_missing_bounds_is_internal_error(self):
+        with self.assertRaisesRegex(CCPPError, 'plan_lazy_allocations'):
+            _lazy_alloc_lines(self._call('a', [self._sv('x', [])]), '  ')
+
+    def test_one_guard_per_level_and_fresh_inside_subcycle(self):
+        # One guard per level; a loop may run zero times, so a guard inside
+        # it does not cover later calls.
+        x = self._sv('x', ['n'])
+        z = self._sv('z', ['n'])
+        items = [
+            ResolvedSubcycle(loop='2', loop_std_name='',
+                             calls=[self._call('in_loop', [z])]),
+            self._call('first', [x]),
+            self._call('second', [x]),
+            self._call('after_loop', [z]),
+        ]
+        import generator.group_cap as gc
+        orig = gc._emit_one_call
+        emitted = []
+
+        def fake(call, indent, lines, *a, lazy_done=None, **k):
+            lines.extend(_lazy_alloc_lines(call, indent, lazy_done))
+            emitted.append(call.scheme_name)
+        gc._emit_one_call = fake
+        try:
+            lines = []
+            _emit_phase_items(items, '  ', lines, depth=1)
+        finally:
+            gc._emit_one_call = orig
+        allocs = [l.strip() for l in lines if 'allocate(' in l and 'allocated' not in l]
+        self.assertEqual(allocs, [
+            'allocate(ccpp_suite_data(inst)%z(n))',   # inside the loop
+            'allocate(ccpp_suite_data(inst)%x(n))',   # first top-level use
+            'allocate(ccpp_suite_data(inst)%z(n))',   # after the loop
+        ])
 
 
 ########################################################################

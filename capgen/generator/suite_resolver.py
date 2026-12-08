@@ -1047,6 +1047,15 @@ class SuiteVar:
     source_scheme : str
         Name of the scheme that first declared it (intent out).
     source_phase : str
+    lazy_alloc : bool
+        Size is written in ``init``, so the group cap allocates it on first
+        use instead of ``suite_data_init_fields``.  Set by
+        :func:`validate_init_dimensions`.
+    lazy_alloc_bounds : list of str
+        Fortran bounds for that allocation, one per dimension.
+    lazy_alloc_uses : dict
+        ``{module: {symbol}}`` needed by the bounds.  Both set by
+        :func:`plan_lazy_allocations`.
     """
     standard_name: str
     local_name: str
@@ -1059,6 +1068,9 @@ class SuiteVar:
     suite_module_name: str = ''
     inst_access: str = '(1)'
     allocatable: bool = False
+    lazy_alloc: bool = False
+    lazy_alloc_bounds: List[str] = field(default_factory=list)
+    lazy_alloc_uses: Dict[str, Set[str]] = field(default_factory=dict)
 
     @property
     def access_path(self) -> str:
@@ -2682,61 +2694,211 @@ def resolve_suite(
     )
 
 
-def validate_init_dimensions(suite_res: SuiteResolution) -> None:
-    """Reject suite-owned vars whose suite-time allocation can't be sized.
+# A dimension written in these phases can change after allocation.
+_PHASES_AFTER_INIT = ('timestep_init', 'run', 'timestep_final', 'final')
 
-    capgen allocates every non-allocatable, dimensioned suite-owned
-    variable once in ``suite_data_init_fields``, which runs at the very
-    start of ``<suite>_init`` -- before any ``init`` / ``timestep_init`` /
-    ``run`` scheme code.  Only the ``register`` phase completes earlier, so
-    a dimension whose value is written by a scheme in any later phase is not
-    yet set when the allocation happens (the size would be uninitialised
-    memory).  Such a variable must instead be declared ``allocatable``
-    (Fortran ``allocatable, intent(out)`` + metadata ``allocatable = True``)
-    so its producing scheme allocates it once the size is known.
 
-    This is sound (no false positives) but intentionally partial: it sees
-    only dimensions a *scheme* writes.  A host that recomputes a host-owned
-    dimension in its own driver each step is invisible here -- there is no
-    metadata signal for it.
+def _dim_tokens(dimensions: List[str]) -> List[str]:
+    """Return the bound tokens of a dimension list, in order.
 
-    Raises
-    ------
-    CCPPError
-        If a non-allocatable suite-owned variable is dimensioned by a
-        standard name written by a scheme in a phase after ``register``.
+    >>> _dim_tokens(['ccpp_constant_one:ncol', 'nlev'])
+    ['ccpp_constant_one', 'ncol', 'nlev']
     """
-    written_after_register: Set[str] = set()
+    return [tok.strip() for dim in dimensions for tok in dim.split(':')]
+
+
+def _writes(resolved_call) -> Set[str]:
+    """Standard names *resolved_call* writes (intent ``out`` or ``inout``)."""
+    return {arg.standard_name for arg in resolved_call.args
+            if (arg.intent or 'in') in ('out', 'inout')}
+
+
+def _references(resolved_call, std_name: str) -> bool:
+    """True if *resolved_call* passes *std_name* as an argument."""
+    return any(arg.standard_name == std_name for arg in resolved_call.args)
+
+
+def validate_init_dimensions(suite_res: SuiteResolution) -> None:
+    """Decide who allocates each non-allocatable, dimensioned suite var.
+
+    By where its dimensions are set:
+
+    * **Host, or ``register`` only** -- eager, in ``suite_data_init_fields``.
+    * **A scheme in ``init``** -- marked :attr:`SuiteVar.lazy_alloc`; the
+      group cap allocates it just before its first use.  Raises unless:
+
+      - every ``init`` write of the dimension precedes the first ``init``
+        use of the var (suite-level ``<init>`` first, then SDF order);
+      - the var is not used in ``register`` or by the suite-level
+        ``<init>``/``<final>`` schemes (the suite cap has no guard).
+
+    * **A scheme after ``init``** -- raises: the var must be
+      ``allocatable`` so its producing scheme allocates it.
+
+    Only scheme writes are seen; a host driver that changes a host
+    dimension is invisible here.
+    """
+    suite_init_call = getattr(suite_res, 'suite_init_call', None)
+    suite_final_call = getattr(suite_res, 'suite_final_call', None)
+
+    # std -> first (phase, scheme) writing it after init.
+    written_late: Dict[str, Tuple[str, str]] = {}
+    # Init calls in execution order; the suite <init> hook runs first.
+    init_timeline = []
+    if suite_init_call is not None:
+        init_timeline.append(suite_init_call)
+    register_calls = []
     for resolved_group in suite_res.groups:
-        for phase, items in resolved_group.phase_calls.items():
-            if phase == 'register':
-                continue
-            for resolved_call in iter_phase_calls(items):
-                for arg in resolved_call.args:
-                    if (arg.intent or 'in') in ('out', 'inout'):
-                        written_after_register.add(arg.standard_name)
+        phase_calls = resolved_group.phase_calls
+        init_timeline.extend(iter_phase_calls(phase_calls.get('init', [])))
+        register_calls.extend(iter_phase_calls(phase_calls.get('register', [])))
+        for phase in _PHASES_AFTER_INIT:
+            for resolved_call in iter_phase_calls(phase_calls.get(phase, [])):
+                for std in _writes(resolved_call):
+                    written_late.setdefault(
+                        std, (phase, resolved_call.scheme_name))
+    if suite_final_call is not None:
+        for std in _writes(suite_final_call):
+            written_late.setdefault(
+                std, ('final', suite_final_call.scheme_name))
+
+    # std -> index of its last write in init_timeline.
+    last_init_write: Dict[str, int] = {}
+    for idx, resolved_call in enumerate(init_timeline):
+        for std in _writes(resolved_call):
+            last_init_write[std] = idx
 
     for suite_var in suite_res.suite_vars.values():
         if suite_var.allocatable or not suite_var.dimensions:
             continue
-        for dim in suite_var.dimensions:
-            for token in dim.split(':'):
-                token = token.strip()
-                if token in written_after_register:
+        tokens = _dim_tokens(suite_var.dimensions)
+        var = suite_var.standard_name
+
+        for token in tokens:
+            if token in written_late:
+                phase, scheme = written_late[token]
+                raise CCPPError(
+                    "Suite-owned variable '{var}' is allocated by capgen, "
+                    "but its dimension '{dim}' is written by scheme "
+                    "'{scheme}' in the '{phase}' phase, so its size can "
+                    "change after the allocation.\n"
+                    "  Declare '{var}' allocatable -- 'allocatable, "
+                    "intent(out)' in the producing scheme's Fortran and "
+                    "'allocatable = True' in its metadata -- so the scheme "
+                    "allocates it once '{dim}' is set.".format(
+                        var=var, dim=token, scheme=scheme, phase=phase,
+                    )
+                )
+
+        init_dims = [t for t in tokens if t in last_init_write]
+        if not init_dims:
+            continue    # eager
+
+        remedy = (
+            "\n  Either make '{var}' allocatable ('allocatable, intent(out)' "
+            "in the producing scheme's Fortran and 'allocatable = True' in "
+            "its metadata) so that scheme allocates it, or set "
+            "{dims} in the register phase.".format(
+                var=var, dims=', '.join("'{}'".format(d) for d in init_dims),
+            )
+        )
+        for label, call in (('register', None),
+                            ('suite-level <init>', suite_init_call),
+                            ('suite-level <final>', suite_final_call)):
+            calls = register_calls if call is None else [call]
+            for resolved_call in calls:
+                if _references(resolved_call, var):
                     raise CCPPError(
-                        "Suite-owned variable '{var}' is allocated by the "
-                        "suite at init time (in suite_data_init_fields), but "
-                        "its dimension '{dim}' is written by a scheme in a "
-                        "phase after 'register', so its size is not yet known "
-                        "when the allocation runs (the allocation would use "
-                        "uninitialised memory).\n"
-                        "  Declare '{var}' allocatable -- 'allocatable, "
-                        "intent(out)' in the producing scheme's Fortran and "
-                        "'allocatable = True' in its metadata -- so the scheme "
-                        "allocates it once '{dim}' is set.".format(
-                            var=suite_var.standard_name, dim=token,
+                        "Suite-owned variable '{var}' is sized by {dims}, "
+                        "which a scheme writes in the init phase, so capgen "
+                        "allocates it lazily in the group caps.  But "
+                        "scheme '{scheme}' references it from the {label} "
+                        "call, where it is not yet allocated.{remedy}".format(
+                            var=var, scheme=resolved_call.scheme_name,
+                            label=label, remedy=remedy,
+                            dims=', '.join("'{}'".format(d) for d in init_dims),
                         )
                     )
+
+        first_use = next(
+            (idx for idx, resolved_call in enumerate(init_timeline)
+             if _references(resolved_call, var)),
+            None,
+        )
+        if first_use is not None:
+            for dim in init_dims:
+                if last_init_write[dim] >= first_use:
+                    raise CCPPError(
+                        "Suite-owned variable '{var}' is sized by '{dim}', "
+                        "which a scheme writes in the init phase, so capgen "
+                        "allocates it just before its first use.  But "
+                        "scheme '{writer}' writes '{dim}' at or after the "
+                        "first init-phase use of '{var}' (by scheme "
+                        "'{reader}'), so the size would not be final when "
+                        "the allocation runs.  Schemes run in SDF order "
+                        "within a phase, with groups in SDF order.{remedy}".format(
+                            var=var, dim=dim,
+                            writer=init_timeline[last_init_write[dim]].scheme_name,
+                            reader=init_timeline[first_use].scheme_name,
+                            remedy=remedy,
+                        )
+                    )
+        suite_var.lazy_alloc = True
+
+
+def plan_lazy_allocations(
+    suite_res: SuiteResolution,
+    host_dict: Dict[str, HostVarEntry],
+) -> None:
+    """Set :attr:`SuiteVar.lazy_alloc_bounds` and ``lazy_alloc_uses`` for
+    each lazy suite var.  Run after :func:`validate_init_dimensions`.
+
+    Raises CCPPError if a bound is a control variable or unresolvable.
+    """
+    suite_vars = suite_res.suite_vars
+    for suite_var in suite_vars.values():
+        if not suite_var.lazy_alloc:
+            continue
+        bounds: List[str] = []
+        uses: Dict[str, Set[str]] = {}
+        for dim in suite_var.dimensions:
+            if ':' in dim:
+                lower, upper = (t.strip() for t in dim.split(':', 1))
+            else:
+                lower, upper = _CCPP_CONSTANT_ONE, dim.strip()
+            exprs = []
+            for token in (lower, upper):
+                if token == _CONST_NUM_STD:
+                    exprs.append('{}{}%num_layer_vars'.format(
+                        _CONST_OBJ_VAR, suite_var.inst_access))
+                    uses.setdefault(_HOST_CONST_MOD, set()).add(_CONST_OBJ_VAR)
+                    continue
+                entry = host_dict.get(token)
+                if entry is not None and entry.is_control:
+                    raise CCPPError(
+                        "Suite-owned variable '{}' dimension '{}' is a "
+                        "control variable; suite data must use host-module "
+                        "or suite-owned dimensions".format(
+                            suite_var.standard_name, token)
+                    )
+                expr = _resolve_single_bound(token, host_dict, set(),
+                                             suite_vars=suite_vars)
+                if expr is None:
+                    raise CCPPError(
+                        "Cannot resolve dimension '{}' of suite-owned "
+                        "variable '{}' from host or suite variables".format(
+                            token, suite_var.standard_name)
+                    )
+                if entry is not None and entry.module_name is not None:
+                    uses.setdefault(entry.module_name, set()).add(
+                        _root_symbol(entry.access_path))
+                elif token in suite_vars:
+                    uses.setdefault(suite_vars[token].module_name, set()).add(
+                        'ccpp_suite_data')
+                exprs.append(expr)
+            bounds.append(exprs[1] if exprs[0] == '1' else ':'.join(exprs))
+        suite_var.lazy_alloc_bounds = bounds
+        suite_var.lazy_alloc_uses = uses
 
 
 # auto-clone-constituents: BEGIN legacy-shim helpers.  Delete this

@@ -71,6 +71,9 @@ def _collect_dim_uses(
     seen: set = set()
     suite_var_std_names = set(suite_vars.keys())
     for suite_var in sorted(suite_vars.values(), key=lambda v: v.standard_name):
+        # Lazy vars: the group cap allocates them and USEs their dims.
+        if getattr(suite_var, 'lazy_alloc', False):
+            continue
         for dim_std in suite_var.dimensions:
             if dim_std in seen:
                 continue
@@ -362,7 +365,10 @@ def _generate_suite_data(
             # wrong (its extent may not be known until the scheme runs).  The
             # suite still OWNS the storage, so final_fields below deallocates
             # it regardless of who allocated it.
-            if suite_var.dimensions and not suite_var.allocatable:
+            # Lazy vars (sized in init) are skipped too; the group cap
+            # allocates them.
+            if (suite_var.dimensions and not suite_var.allocatable
+                    and not getattr(suite_var, 'lazy_alloc', False)):
                 dim_exprs = [
                     _dim_local_expr(d, suite_vars, host_dict)
                     for d in suite_var.dimensions

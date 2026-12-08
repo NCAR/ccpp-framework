@@ -45,6 +45,8 @@ from generator.trace import (
 )
 
 _INDENT = '  '
+# Stay inside Fortran's 132-column limit.
+_MAX_LINE = 120
 _CONT   = ' &'
 
 # Canonical phase order used for code-emission ordering in the group cap:
@@ -302,6 +304,11 @@ def _collect_group_uses(
                     entry = host_dict.get(std_name) if host_dict else None
                     if entry is not None and entry.module_name is not None:
                         _add(entry.module_name, _root_symbol(entry.access_path))
+                # Symbols needed by lazy-allocation bounds.
+                if arg.suite_var is not None and arg.suite_var.lazy_alloc:
+                    for mod, syms in arg.suite_var.lazy_alloc_uses.items():
+                        for sym in syms:
+                            _add(mod, sym)
                 # Constituent extra symbols (index_of_X, etc.) live in the
                 # suite cap module along with the constituent arrays.
                 if arg.source == 'constituent' and arg.constituent_module_name:
@@ -728,6 +735,7 @@ def _emit_phase_items(
     logger=None,
     suite_name: str = '',
     group_name: str = '',
+    lazy_done: Optional[Set[str]] = None,
 ) -> None:
     """Recursively emit Fortran for a list of :data:`PhaseItem` objects.
 
@@ -735,12 +743,18 @@ def _emit_phase_items(
     transforms).  A :class:`ResolvedSubcycle` becomes a ``do`` loop
     that wraps recursively-emitted children, with one fresh integer
     loop variable per nesting level.
+
+    *lazy_done*: lazy suite vars already guarded at this level.  A
+    subcycle gets a copy, since a loop may run zero times.
     """
+    if lazy_done is None:
+        lazy_done = set()
     for item in items:
         if isinstance(item, ResolvedCall):
             _emit_one_call(
                 item, indent, lines, phase, errflg_local, errmsg_local,
                 logger=logger, suite_name=suite_name, group_name=group_name,
+                lazy_done=lazy_done,
             )
         elif isinstance(item, ResolvedSubcycle):
             counter = _loop_counter_name(depth)
@@ -753,9 +767,55 @@ def _emit_phase_items(
                 errflg_local=errflg_local,
                 errmsg_local=errmsg_local,
                 logger=logger, suite_name=suite_name, group_name=group_name,
+                lazy_done=set(lazy_done),
             )
             lines.append('{}end do'.format(indent))
             lines.append('')
+
+
+def _lazy_alloc_lines(
+    resolved_call: ResolvedCall,
+    indent: str,
+    lazy_done: Optional[Set[str]] = None,
+) -> List[str]:
+    """Return a guarded ``allocate`` for each lazy suite var in
+    *resolved_call* not yet in *lazy_done* (which it updates).
+
+    Raises CCPPError if :func:`plan_lazy_allocations` was not run.
+    """
+    if lazy_done is None:
+        lazy_done = set()
+    lines: List[str] = []
+    for arg in resolved_call.args:
+        suite_var = arg.suite_var
+        if suite_var is None or not suite_var.lazy_alloc:
+            continue
+        if suite_var.standard_name in lazy_done:
+            continue
+        if not suite_var.lazy_alloc_bounds:
+            raise CCPPError(
+                "Internal error: suite-owned variable '{}' is allocated "
+                "lazily but has no allocation bounds; call "
+                "plan_lazy_allocations before writing the group "
+                "caps".format(suite_var.standard_name)
+            )
+        lazy_done.add(suite_var.standard_name)
+        path = suite_var.access_path
+        bounds = suite_var.lazy_alloc_bounds
+        alloc = '{}  allocate({}({}))'.format(indent, path, ', '.join(bounds))
+        if len(alloc) > _MAX_LINE:
+            # One bound per continuation line.
+            alloc_lines = ['{}  allocate({}( &'.format(indent, path)]
+            for i, bound in enumerate(bounds):
+                sep = ', &' if i < len(bounds) - 1 else '))'
+                alloc_lines.append('{}      {}{}'.format(indent, bound, sep))
+        else:
+            alloc_lines = [alloc]
+        lines.append('{}! Sized in init: allocate on first use.'.format(indent))
+        lines.append('{}if (.not. allocated({})) then'.format(indent, path))
+        lines.extend(alloc_lines)
+        lines.append('{}end if'.format(indent))
+    return lines
 
 
 def _emit_one_call(
@@ -768,6 +828,7 @@ def _emit_one_call(
     logger=None,
     suite_name: str = '',
     group_name: str = '',
+    lazy_done: Optional[Set[str]] = None,
 ) -> None:
     """Append Fortran lines for a single scheme call (with transforms + errcheck).
 
@@ -777,6 +838,9 @@ def _emit_one_call(
     This covers group-cap calls AND the suite-level ``<init>``/``<final>``
     hooks, which share this emitter (see ``suite_cap.py``).
     """
+    # Pre-call: allocate lazy suite vars (sized in init) on first use.
+    lines.extend(_lazy_alloc_lines(resolved_call, indent, lazy_done))
+
     # Pre-call: runtime guard for any non-optional arg whose host declares
     # ``active = (...)``.  Emitted before transforms so an inactive-but-required
     # var bails out with a clear error rather than reading host memory through
