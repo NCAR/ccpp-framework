@@ -21,10 +21,9 @@ corresponding Fortran subroutine:
    :func:`_check_definition_character_lengths`.  Control tables are exempt.
 
 Before any of that, every Fortran file is checked against the 132-column
-free-form limit: by default, a compiler ignores whatever follows column 132
-while this parser does not, so text past it makes the two read different code.
-Over-long scheme source is an error; over-long host source is a warning (see
-_LINE_LENGTH_SEVERITY below).
+free-form limit. Non-comment text past the limit can make the compiler and
+this parser read different code. Over-long scheme source is an error;
+over-long host source is a warning. Comment-only overruns are warnings.
 
 Asymmetric treatment of ``optional``:
 
@@ -89,11 +88,60 @@ _LINE_LENGTH_SEVERITY = {
 }
 
 
-def _line_length_violations(fpath: str) -> List[Tuple[int, int]]:
+class _LineLengthViolation(NamedTuple):
+    """One physical source line that extends past the free-form limit."""
+
+    line_no: int
+    columns: int
+    comment_only: bool
+
+
+# OpenMP/OpenACC, preprocessor, and compiler directives remain source for
+# line-length purposes even when their sentinels look like comments.
+_DIRECTIVE_RE = re.compile(
+    r'^\s*(?:#|!(?:\$|[A-Za-z][A-Za-z0-9_]*\$|IBM\*|CDIR\b))',
+    re.IGNORECASE,
+)
+
+
+def _split_fortran_comment(
+    line: str,
+    quote: Optional[str] = None,
+) -> Tuple[str, Optional[str], bool]:
+    """Split a physical Fortran line at a real comment delimiter.
+
+    Quotes doubled inside a character literal are escapes.  *quote* carries
+    character-literal context across a continued physical line.  Directive
+    sentinels such as !$omp and !DIR$ are not comments.
+    """
+    if quote is None and _DIRECTIVE_RE.match(line):
+        return line, None, False
+
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote is not None:
+            if char == quote:
+                if index + 1 < len(line) and line[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == '!':
+            return line[:index], None, True
+        index += 1
+    if quote is not None and not line.rstrip().endswith('&'):
+        quote = None
+    return line, quote, False
+
+
+def _line_length_violations(fpath: str) -> List[_LineLengthViolation]:
     """Return the lines of one Fortran file past :data:`FREE_FORM_MAX_COLUMNS`.
 
     Trailing blanks are measured out, and a tab counts as one character,
-    as it does for the standard's column count.
+    as it does for the standard's column count.  A line whose non-comment
+    portion fits but whose comment does not is marked ``comment_only``.
 
     Parameters
     ----------
@@ -102,17 +150,24 @@ def _line_length_violations(fpath: str) -> List[Tuple[int, int]]:
 
     Returns
     -------
-    list of tuple
-        ``(line_number, columns)``, one per violation.
+    list of _LineLengthViolation
+        One record per violation.
     """
     violations = []
+    quote: Optional[str] = None
     with open(fpath) as fh:
         for line_no, line in enumerate(fh, start=1):
+            code, quote, has_comment = _split_fortran_comment(line, quote)
             text = line.rstrip()
-            if len(text) > FREE_FORM_MAX_COLUMNS:
-                violations.append(
-                    (line_no, len(text)),
-                )
+            code = code.rstrip()
+            if len(code) > FREE_FORM_MAX_COLUMNS:
+                violations.append(_LineLengthViolation(
+                    line_no, len(code), False,
+                ))
+            elif has_comment and len(text) > FREE_FORM_MAX_COLUMNS:
+                violations.append(_LineLengthViolation(
+                    line_no, len(text), True,
+                ))
     return violations
 
 
@@ -139,12 +194,19 @@ def _check_line_lengths(
     for fpath in source_files:
         side = side_map.get(os.path.realpath(fpath), default_side)
         severity = _LINE_LENGTH_SEVERITY[side]
-        for line_no, columns in _line_length_violations(fpath):
+        for violation in _line_length_violations(fpath):
+            line_no = violation.line_no
+            columns = violation.columns
             where = "{}:{}: line is {} columns, {} past the limit of {}".format(
                 fpath, line_no, columns,
                 columns - FREE_FORM_MAX_COLUMNS, FREE_FORM_MAX_COLUMNS,
             )
-            if severity == 'error':
+            if violation.comment_only:
+                log.warning(
+                    "%s.  Only comment text exceeds the limit; wrap the comment",
+                    where,
+                )
+            elif severity == 'error':
                 errors.append("{}.  Wrap the line.".format(where))
             else:
                 log.warning(

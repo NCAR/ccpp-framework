@@ -1184,8 +1184,8 @@ number_of_ccpp_constituents)`.  E2e fixture:
 Validates **scheme** metadata against scheme Fortran files, and (since
 2026-06-01) **host** and **DDT** metadata against host module-level
 declarations and derived-type definitions.  Before it parses any of that
-Fortran it checks the source against the 132-column free-form limit
-(§7.5).
+Fortran it checks non-comment source against the 132-column free-form
+limit and warns for comment-only overruns (§7.5).
 
 ### 7.1 What the validator checks
 
@@ -1281,19 +1281,26 @@ dummy arguments (scheme args and control/lifecycle variables).
 
 ### 7.5 Line length: 132 columns (2026-10-23)
 
-Free-form Fortran ends at column 132.  A compiler ignores whatever
-follows; the parser does not, so a character past column 132 means the
-two read different code — NCAR/ccpp-framework#788, where a stray `&` at
-column 135 was dropped by the compiler, honoured by the parser, and
-surfaced as eight attribute mismatches on arguments that were declared
-correctly.  CCPP source must be 132 columns or fewer, checked before any
-Fortran is parsed (lines are measured with trailing blanks removed):
+The free-form Fortran statement field ends at column 132.  Non-comment
+source past that point can make the compiler and parser read different
+code — NCAR/ccpp-framework#788, where a stray `&` at column 135 was
+dropped by the compiler, honoured by the parser, and surfaced as eight
+attribute mismatches on arguments that were declared correctly.
+Non-comment CCPP source must be 132 columns or fewer, checked before any
+Fortran is parsed (trailing blanks are ignored):
 
 ```text
 ERROR: Fortran source must be 132 columns or fewer.  Nothing was parsed.
 ERROR: mynnedmf_wrapper.F90:264: line is 135 columns, 3 past the limit
 of 132.  Wrap the line.
 ```
+
+If only an ordinary comment exceeds the limit, the validator warns and
+continues.  Comment delimiters are recognized outside character literals,
+including continued literals; preprocessor, OpenMP/OpenACC and compiler
+directive sentinels remain source and are enforced normally.  A comment
+whose `!` occurs after column 132 is still comment-only when only blanks
+precede it beyond the statement field.
 
 Scheme source errors, host source warns: #788 settled the rule for code
 CCPP owns, not for host model source.  The severity is one table,

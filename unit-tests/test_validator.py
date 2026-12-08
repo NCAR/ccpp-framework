@@ -2118,7 +2118,7 @@ class TestLineLengthLimit(unittest.TestCase):
     HOST_F90 = (
         "module h788\n"
         "  implicit none\n"
-        "  integer :: nlev" + " " * 130 + "! a long trailing comment\n"
+        "  integer :: nlev" + " " * 115 + ", spare\n"
         "end module h788\n"
     )
 
@@ -2155,7 +2155,7 @@ class TestLineLengthLimit(unittest.TestCase):
     CTRL_F90 = (
         "module c788\n"
         "  implicit none\n"
-        "  integer :: errflg" + " " * 130 + "! a long trailing comment\n"
+        "  integer :: errflg" + " " * 113 + ", spare\n"
         "end module c788\n"
     )
 
@@ -2179,7 +2179,7 @@ class TestLineLengthLimit(unittest.TestCase):
         "module d788\n"
         "  implicit none\n"
         "  type :: d788_t\n"
-        "    integer :: n" + " " * 120 + "! a long trailing comment\n"
+        "    integer :: n" + " " * 117 + ", spare\n"
         "  end type d788_t\n"
         "end module d788\n"
     )
@@ -2247,6 +2247,19 @@ class TestLineLengthLimit(unittest.TestCase):
         self.assertIn('132', joined)
         self.assertIn('s788.F90:{}'.format(self.LONG_LINE_NO), joined)
 
+    def test_scheme_comment_overrun_warns_and_keeps_going(self):
+        source = self.CLEAN_F90.replace(
+            "    integer, intent(out) :: errflg\n",
+            "    integer, intent(out) :: errflg  !" + " comment" * 20 + "\n",
+        )
+        path = self._write('clean_comment.F90', source)
+        with self.assertLogs(val_mod._LOGGER, level='WARNING') as caught:
+            errors = validate([self.clean_meta], [path])
+        self.assertEqual(errors, [])
+        messages = [message for message in caught.output
+                    if 'Only comment text exceeds the limit' in message]
+        self.assertEqual(len(messages), 1, caught.output)
+
     def test_nothing_is_parsed_when_the_limit_is_exceeded(self):
         # Without the check, the joined declarations give an intent mismatch
         # on 'qgrs', which is declared correctly.
@@ -2286,6 +2299,53 @@ class TestLineLengthLimit(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue([m for m in caught.output if where in m])
 
+    def test_comment_delimiter_after_limit_can_be_comment_only(self):
+        path = self._write('late_comment.F90', (
+            "integer :: i" + " " * 130 + "! comment\n"
+        ))
+        violations = val_mod._line_length_violations(path)
+        self.assertEqual(len(violations), 1)
+        self.assertTrue(violations[0].comment_only)
+
+    def test_full_line_comment_overrun_is_comment_only(self):
+        path = self._write('full_comment.F90', "!" + "x" * 140 + "\n")
+        violations = val_mod._line_length_violations(path)
+        self.assertEqual(len(violations), 1)
+        self.assertTrue(violations[0].comment_only)
+
+    def test_exclamation_in_character_literal_is_source(self):
+        path = self._write('literal.F90', (
+            "print *, 'not!a comment" + "x" * 120 + "'\n"
+        ))
+        violations = val_mod._line_length_violations(path)
+        self.assertEqual(len(violations), 1)
+        self.assertFalse(violations[0].comment_only)
+
+    def test_directive_sentinel_is_source(self):
+        path = self._write('directive.F90', (
+            "!$omp parallel do " + "x" * 120 + "\n"
+        ))
+        violations = val_mod._line_length_violations(path)
+        self.assertEqual(len(violations), 1)
+        self.assertFalse(violations[0].comment_only)
+
+    def test_preprocessor_directive_is_source(self):
+        path = self._write('preprocessor.F90', (
+            "#if !defined(SOME_MACRO)" + " " * 110 + "&& defined(OTHER)\n"
+        ))
+        violations = val_mod._line_length_violations(path)
+        self.assertEqual(len(violations), 1)
+        self.assertFalse(violations[0].comment_only)
+
+    def test_continued_character_literal_keeps_quote_context(self):
+        path = self._write('continued_literal.F90', (
+            "text = 'start &\n"
+            "&not!a comment" + "x" * 120 + "'\n"
+        ))
+        violations = val_mod._line_length_violations(path)
+        self.assertEqual(len(violations), 1)
+        self.assertFalse(violations[0].comment_only)
+
     def test_trailing_blanks_are_not_a_violation(self):
         padded = self._write('padded.F90', (
             "module padded\n"
@@ -2297,8 +2357,11 @@ class TestLineLengthLimit(unittest.TestCase):
     def test_violation_reports_line_and_columns(self):
         violations = val_mod._line_length_violations(self.scheme_f90)
         self.assertEqual(len(violations), 1)
-        line_no, columns = violations[0]
-        self.assertEqual((line_no, columns), (self.LONG_LINE_NO, 146))
+        violation = violations[0]
+        self.assertEqual(
+            (violation.line_no, violation.columns, violation.comment_only),
+            (self.LONG_LINE_NO, 146, False),
+        )
 
 
 def load_tests(loader, tests, ignore):
