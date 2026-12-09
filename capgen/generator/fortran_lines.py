@@ -12,7 +12,7 @@ the finished line list, so a line already within the limit is emitted
 unchanged and wrapping shows up in generated output only where a line would
 have overrun.
 
-Four ways to break a line, tried in this order:
+Five ways to break a line, tried in this order:
 
 1. A logical ``if (<cond>) <stmt>`` breaks after the condition -- the one
    structural break the statement has.
@@ -25,18 +25,17 @@ Four ways to break a line, tried in this order:
    same way a long argument list does.
 4. A piece with no comma to break on but with a character literal across
    the limit -- for example an ``errmsg`` -- continues the literal itself.
+5. Anything else breaks after a blank or before a ``%``, failing that
+   mid-token with ``&`` on both sides.
 
 A trailing comment moves onto its own line above the statement.
-
-A line none of that can break is a generator, so :func:`wrap_fortran_lines`
-raises ``CCPPError`` naming the file and what it could not break.
 """
 
 import logging
 import re
 from typing import List, Optional, Sequence, Tuple
 
-from metadata.parse_tools import CCPPError, open_if_changed
+from metadata.parse_tools import open_if_changed
 from metadata.parse_tools import GENERATED_MAX_COLUMNS
 
 # Continuation indent, in spaces added to the statement's own indent.
@@ -55,7 +54,6 @@ _IF_RE = re.compile(r'[ \t]*if[ \t]*\(', re.IGNORECASE)
 
 def wrap_fortran_lines(
     lines: Sequence[str],
-    path: Optional[str] = None,
     limit: int = GENERATED_MAX_COLUMNS,
 ) -> List[str]:
     """Return *lines* with every over-long line broken into continuations.
@@ -64,8 +62,6 @@ def wrap_fortran_lines(
     ----------
     lines : sequence of str
         Generated Fortran source lines, without trailing newlines.
-    path : str, optional
-        Output path, used only to name the file in an error message.
     limit : int
         Column limit; defaults to :data:`GENERATED_MAX_COLUMNS`.
 
@@ -74,12 +70,6 @@ def wrap_fortran_lines(
     list of str
         The same lines, with any line past *limit* replaced by the
         continuation block that carries the same statement.
-
-    Raises
-    ------
-    CCPPError
-        If a line is past *limit* and holds no comma and no character
-        literal to break at.
 
     Examples
     --------
@@ -113,7 +103,7 @@ def wrap_fortran_lines(
         if len(line) <= limit:
             out.append(line)
         else:
-            out.extend(_wrap_one(line, limit, path))
+            out.extend(_wrap_one(line, limit))
     return out
 
 
@@ -141,7 +131,7 @@ def write_fortran(
     str
         *out_path*, for the caller to return on.
     """
-    wrapped = wrap_fortran_lines(lines, path=out_path)
+    wrapped = wrap_fortran_lines(lines)
     with open_if_changed(out_path, logger=logger) as fh:
         fh.write('\n'.join(wrapped) + '\n')
     return out_path
@@ -152,7 +142,7 @@ def write_fortran(
 ########################################################################
 
 
-def _wrap_one(line: str, limit: int, path: Optional[str]) -> List[str]:
+def _wrap_one(line: str, limit: int) -> List[str]:
     """Return the continuation block for one over-long *line*."""
     indent = line[:len(line) - len(line.lstrip())]
     code, comment = _split_comment(line)
@@ -168,7 +158,7 @@ def _wrap_one(line: str, limit: int, path: Optional[str]) -> List[str]:
         out.extend(_wrap_comment(indent, comment, limit))
     if not code:
         return out
-    out.extend(_wrap_code(indent, code, limit, trailing_amp, path))
+    out.extend(_wrap_code(indent, code, limit, trailing_amp))
     return out
 
 
@@ -225,7 +215,6 @@ def _wrap_code(
     code: str,
     limit: int,
     trailing_amp: bool,
-    path: Optional[str],
 ) -> List[str]:
     """Return the finished continuation lines for one statement."""
     logical_if = _logical_if_split(code)
@@ -234,7 +223,7 @@ def _wrap_code(
         cont = indent + ' ' * _CODE_CONT_INDENT
         rows = [(condition, False)]
         rows.extend(_pack(cont, _comma_chunks(cont + action), limit - 2))
-        rows = _split_literals(rows, cont, limit, path, code)
+        rows = _break_long_rows(rows, cont, limit)
         return _add_continuations(rows, trailing_amp)
 
     only = _ONLY_RE.search(code)
@@ -248,7 +237,7 @@ def _wrap_code(
         cont = indent + ' ' * _CODE_CONT_INDENT
         rows = _pack(cont, _comma_chunks(code), limit - 2)
 
-    rows = _split_literals(rows, cont, limit, path, code)
+    rows = _break_long_rows(rows, cont, limit)
     return _add_continuations(rows, trailing_amp)
 
 
@@ -362,24 +351,22 @@ def _pack(
     return rows
 
 
-def _split_literals(
+def _break_long_rows(
     rows: Sequence[Tuple[str, bool]],
     cont: str,
     limit: int,
-    path: Optional[str],
-    statement: str,
 ) -> List[Tuple[str, bool]]:
-    """Break any row still past the limit inside its character literal."""
+    """Break rows still past the limit, in the literal if one overruns."""
     out: List[Tuple[str, bool]] = []
     for text, tight in rows:
         # A row ending in a tight ``&`` needs one column for it; one that
         # takes a ``' &'`` needs two. Assume two throughout.
         if len(text) <= limit - 2:
             out.append((text, tight))
+        elif _literal_at(text, limit - 2)[0] is not None:
+            out.extend(_literal_rows(text, cont, limit, tight))
         else:
-            out.extend(
-                _literal_rows(text, cont, limit, path, statement, tight)
-            )
+            out.extend(_hard_rows(text, cont, limit, tight))
     return out
 
 
@@ -387,8 +374,6 @@ def _literal_rows(
     text: str,
     cont: str,
     limit: int,
-    path: Optional[str],
-    statement: str,
     tight: bool,
 ) -> List[Tuple[str, bool]]:
     """Return the rows for *text*, continuing the literal that overruns.
@@ -396,10 +381,9 @@ def _literal_rows(
     The literal straddling the limit is cut into as many pieces as it takes.
     Every piece but the last ends with a tight ``&`` and the next opens with
     ``&``, so the literal resumes with the character right after it.
+    Falls back to :func:`_hard_rows` when that cannot fit.
     """
     quote, open_at = _literal_at(text, limit - 2)
-    if quote is None:
-        raise CCPPError(_unbreakable(path, statement, limit))
     close_at = _literal_end(text, open_at, quote)
     lead = text[:open_at + 1]                 # through the opening delimiter
     content = text[open_at + 1:close_at]      # doubled delimiters intact
@@ -413,10 +397,92 @@ def _literal_rows(
         room = limit - 1 - len(lead)
         cut = _atom_boundary(content, min(room, len(content) - 1), quote)
         if cut < 1:
-            raise CCPPError(_unbreakable(path, statement, limit))
+            return _hard_rows(text, cont, limit, tight)
         rows.append((lead + content[:cut], True))
         content = content[cut:]
         lead = cont + '&'
+
+
+def _hard_rows(
+    text: str,
+    cont: str,
+    limit: int,
+    tight: bool,
+) -> List[Tuple[str, bool]]:
+    """Break *text* after a blank or before a ``%`` outside literals,
+    failing that mid-token with ``&`` on both sides.
+
+    >>> _hard_rows('  x = abcdefghijkl', '    ', 12, False)
+    [('  x =', False), ('    abcdefg', True), ('    &hijkl', False)]
+    """
+    # Too deep an indent could stop progress.
+    if len(cont) > limit // 2:
+        cont = ''
+    inside = _literal_mask(text)
+    rows: List[Tuple[str, bool]] = []
+    prefix = ''
+    start = 0
+    while len(prefix) + len(text) - start > limit - 2:
+        last = start + limit - 2 - len(prefix)
+        cut = _soft_cut(text, inside, start, last)
+        if cut is not None:
+            rows.append(((prefix + text[start:cut]).rstrip(), False))
+            start = cut
+            while text[start] == ' ':
+                start += 1
+            prefix = cont
+        else:
+            cut = last + 1
+            # Don't split a doubled quote.
+            if (inside[cut - 1] and text[cut - 1] in ("'", '"')
+                    and text[cut] == text[cut - 1]):
+                cut -= 1
+            rows.append((prefix + text[start:cut], True))
+            start = cut
+            prefix = cont + '&'
+    rows.append((prefix + text[start:], tight))
+    return rows
+
+
+def _literal_mask(text: str) -> List[bool]:
+    """Per character of *text*: inside a literal, delimiters included?"""
+    mask: List[bool] = []
+    quote = None
+    idx = 0
+    while idx < len(text):
+        char = text[idx]
+        if quote is not None:
+            if char == quote and text[idx + 1:idx + 2] == quote:
+                mask += [True, True]
+                idx += 2
+                continue
+            mask.append(True)
+            if char == quote:
+                quote = None
+        else:
+            if char in ("'", '"'):
+                quote = char
+            mask.append(quote is not None)
+        idx += 1
+    return mask
+
+
+def _soft_cut(
+    text: str,
+    inside: Sequence[bool],
+    start: int,
+    last: int,
+) -> Optional[int]:
+    """Last index in ``(start, last]`` after a blank or before a ``%``,
+    outside literals, or ``None``."""
+    for cut in range(min(last, len(text) - 1), start, -1):
+        if inside[cut - 1] or inside[cut]:
+            continue
+        if text[cut - 1] != ' ' and text[cut] != '%':
+            continue
+        if text[start:cut].strip():
+            return cut
+    return None
 
 
 def _literal_end(text: str, open_at: int, quote: str) -> int:
@@ -507,13 +573,3 @@ def _add_continuations(
         else:
             out.append(text + ' &')
     return out
-
-
-def _unbreakable(path: Optional[str], statement: str, limit: int) -> str:
-    """Return the error message for a statement that cannot be wrapped."""
-    where = ' in {}'.format(path) if path else ''
-    return (
-        "Generated Fortran line{} is longer than {} columns and has no "
-        "comma, logical-if condition or character literal to continue at; "
-        "the emitter has to break it:\n  {}".format(where, limit, statement)
-    )

@@ -7,8 +7,8 @@ is that inverse and :func:`_same` the comparison, so most tests below are
 round-trip tests rather than golden strings.
 
 A continuation line's indent is whitespace between tokens, so :func:`_same`
-compares with runs of blanks *outside* a character literal collapsed.  Inside
-a literal nothing is collapsed: a continued message has to come back byte for
+compares with insignificant blanks *outside* a character literal dropped.
+Inside a literal nothing is dropped: a continued message has to come back byte for
 byte, which is the part a wrapper can silently get wrong.
 """
 
@@ -17,7 +17,7 @@ import os
 import tempfile
 import unittest
 
-from metadata.parse_tools import CCPPError, FREE_FORM_MAX_COLUMNS
+from metadata.parse_tools import FREE_FORM_MAX_COLUMNS
 from generator.fortran_lines import (
     GENERATED_MAX_COLUMNS,
     wrap_fortran_lines,
@@ -55,7 +55,7 @@ def _join(lines):
 
 
 def _normalise(line):
-    """Collapse blank runs outside a character literal; keep literals exact."""
+    """Keep a blank outside a literal only between two word characters."""
     out = []
     quote = None
     idx = 0
@@ -76,9 +76,17 @@ def _normalise(line):
             if out and out[-1] != ' ':
                 out.append(' ')
         else:
+            if (out and out[-1] == ' ' and not
+                    (_word_char(char) and len(out) > 1
+                     and _word_char(out[-2]))):
+                out.pop()
             out.append(char)
         idx += 1
     return ''.join(out).strip()
+
+
+def _word_char(char):
+    return char.isalnum() or char == '_'
 
 
 def _same(wrapped, original):
@@ -355,16 +363,46 @@ class TestTrailingComment(unittest.TestCase):
             self.assertLessEqual(len(out), LIMIT)
 
 
-class TestUnbreakableLineRaises(unittest.TestCase):
-    """An over-long line with nowhere to break is a generator bug."""
+class TestNothingElseToBreakAt(unittest.TestCase):
+    """A line with no comma, logical-if or literal to break at still fits."""
 
-    def test_raises_naming_the_file(self):
-        line = '  ' + 'a' * (LIMIT * 2)
-        with self.assertRaises(CCPPError) as caught:
-            wrap_fortran_lines([line], path='ccpp_bogus_cap.F90')
-        message = str(caught.exception)
-        self.assertIn('ccpp_bogus_cap.F90', message)
-        self.assertIn(str(LIMIT), message)
+    def _check(self, line):
+        wrapped = wrap_fortran_lines([line])
+        for out in wrapped:
+            self.assertLessEqual(len(out), LIMIT, out)
+        self.assertEqual(*_same(wrapped, [line]))
+        return wrapped
+
+    def test_long_ddt_path_breaks_before_a_percent(self):
+        path = '%'.join(['host_model_state'] + [
+            'deeply_nested_member_{:02d}'.format(i) for i in range(6)])
+        line = '    ccpp_tmp_x = 1.0E-3_kind_phys * {}(lb:ub)'.format(path)
+        self.assertNotIn(',', line)
+        self.assertGreater(len(line), LIMIT)
+        wrapped = self._check(line)
+        self.assertFalse(any(out.lstrip().startswith('&')
+                             for out in wrapped))
+        self.assertTrue(all(out.lstrip().startswith('%')
+                            for out in wrapped[1:]))
+
+    def test_name_longer_than_a_line_is_split(self):
+        wrapped = self._check('  x = ' + 'a' * (LIMIT * 2))
+        self.assertTrue(wrapped[1].endswith('&'))
+        self.assertTrue(wrapped[2].lstrip().startswith('&'))
+
+    def test_literal_with_long_text_after_it(self):
+        line = ("  x = " + 'a' * 100 + " // 'a literal that straddles' // "
+                + 'b' * (LIMIT * 2))
+        self._check(line)
+
+    def test_any_mix_round_trips(self):
+        for pad in range(LIMIT):
+            line = ('  ' + 'a' * pad + '%' + 'b' * 50 + " = 'x''y " +
+                    'c' * 30 + "' // " + 'd' * 90 + ' + e%f')
+            wrapped = wrap_fortran_lines([line])
+            for out in wrapped:
+                self.assertLessEqual(len(out), LIMIT, 'pad={}'.format(pad))
+            self.assertEqual(*_same(wrapped, [line]), 'pad={}'.format(pad))
 
 
 class TestWriteFortran(unittest.TestCase):
