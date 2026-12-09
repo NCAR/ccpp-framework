@@ -5,7 +5,7 @@
 #
 #------------------------------------------------------------------------------
 
-set(SCHEME_FILES "unit_conv_scheme_1" "unit_conv_scheme_2")
+set(SCHEME_FILES "unit_conv_scheme_1" "unit_conv_scheme_2" "instance_ws_size" "instance_ws_check")
 set(HOST_FILES   "data" "main")
 set(SUITE_FILES  "suite_unit_conv_suite.xml")
 set(HOST         "test_host")
