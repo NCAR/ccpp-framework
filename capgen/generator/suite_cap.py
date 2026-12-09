@@ -32,6 +32,7 @@ from generator.suite_resolver import (
     ResolvedGroup,
     SuiteResolution,
     iter_phase_calls,
+    _PHYSICS_PHASES,
     _root_symbol,
     # auto-clone-constituents: legacy-shim payload type.
     AutoCloneEntry,
@@ -55,9 +56,6 @@ from generator.group_cap import (
 )
 
 _INDENT = '  '
-
-# Canonical set of physics phases, always dispatched by the suite cap.
-_PHYSICS_PHASES = ('init', 'timestep_init', 'run', 'timestep_final', 'final')
 
 _SUITE_CAP_OWN_SYMS = frozenset(
     ['suite_physics_{}'.format(_p) for _p in _PHYSICS_PHASES]

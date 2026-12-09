@@ -99,13 +99,15 @@ _VDIM_STDS: frozenset = frozenset({
     'vertical_interface_dimension',
 })
 
-# Physics scheme phases that operate on the per-call horizontal slice and
-# therefore receive (ub - lb + 1) when a scheme asks for a scalar
-# horizontal_dimension.  Register is excluded: it runs at suite-cap level
-# with the minimal framework signature (no loop bounds available).
-_PHYSICS_PHASES: frozenset = frozenset({
+# Physics phases, in execution order.  The single definition: the group,
+# suite and host caps import it from here.  These phases operate on the
+# per-call horizontal slice and therefore receive (ub - lb + 1) when a
+# scheme asks for a scalar horizontal_dimension.  Register is excluded: it
+# runs at suite-cap level with the minimal framework signature (no loop
+# bounds available).
+_PHYSICS_PHASES: Tuple[str, ...] = (
     'init', 'timestep_init', 'run', 'timestep_final', 'final',
-})
+)
 
 # Framework constant whose Fortran value is always 1.  Used as the implicit
 # lower bound when a dimension string carries no explicit range, and is the
@@ -1048,8 +1050,10 @@ class SuiteVar:
         Name of the scheme that first declared it (intent out).
     source_phase : str
     lazy_alloc : bool
-        Size is written in ``init``, so the group cap allocates it on first
-        use instead of ``suite_data_init_fields``.  Set by
+        Size is written in ``init``, so a group cap allocates it in ``init``
+        instead of ``suite_data_init_fields``: before its first ``init``
+        use, and at the end of the ``init`` of the group listed in
+        :attr:`ResolvedGroup.lazy_allocs`.  Set by
         :func:`validate_init_dimensions`.
     lazy_alloc_bounds : list of str
         Fortran bounds for that allocation, one per dimension.
@@ -1388,6 +1392,12 @@ class ResolvedGroup:
     phase_calls: Dict[str, List[PhaseItem]] = field(default_factory=dict)
     # Module → symbols referenced by dimension lookups in this group.
     dim_uses: Dict[str, Set[str]] = field(default_factory=dict)
+    # Lazy suite vars this group allocates at the end of its ``init``: those
+    # whose size is last written in this group's ``init`` (or, for the suite
+    # ``<init>`` hook, the first group's).  Allocating there keeps every
+    # lazy allocation in ``init`` and out of the threaded ``run`` phase.
+    # Set by :func:`validate_init_dimensions`.
+    lazy_allocs: List[SuiteVar] = field(default_factory=list)
 
 
 # auto-clone-constituents: snapshot of one consumer-side
@@ -2694,8 +2704,9 @@ def resolve_suite(
     )
 
 
-# A dimension written in these phases can change after allocation.
-_PHASES_AFTER_INIT = ('timestep_init', 'run', 'timestep_final', 'final')
+# A dimension written in these phases can change after allocation.  Kept
+# in execution order: the first late writer found is the one reported.
+_PHASES_AFTER_INIT = _PHYSICS_PHASES[1:]
 
 
 def _dim_tokens(dimensions: List[str]) -> List[str]:
@@ -2725,7 +2736,10 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
 
     * **Host, or ``register`` only** -- eager, in ``suite_data_init_fields``.
     * **A scheme in ``init``** -- marked :attr:`SuiteVar.lazy_alloc`; the
-      group cap allocates it just before its first use.  Raises unless:
+      group cap allocates it just before its first ``init`` use, and at the
+      end of the ``init`` of the group that last writes its dimensions
+      (recorded in :attr:`ResolvedGroup.lazy_allocs`), so it is allocated
+      before any later phase runs.  Raises unless:
 
       - every ``init`` write of the dimension precedes the first ``init``
         use of the var (suite-level ``<init>`` first, then SDF order);
@@ -2744,13 +2758,19 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
     # std -> first (phase, scheme) writing it after init.
     written_late: Dict[str, Tuple[str, str]] = {}
     # Init calls in execution order; the suite <init> hook runs first.
+    # init_owner[i] is the group whose init runs init_timeline[i]; the
+    # suite hook is credited to the first group.
     init_timeline = []
+    init_owner = []
     if suite_init_call is not None:
         init_timeline.append(suite_init_call)
+        init_owner.append(suite_res.groups[0] if suite_res.groups else None)
     register_calls = []
     for resolved_group in suite_res.groups:
         phase_calls = resolved_group.phase_calls
-        init_timeline.extend(iter_phase_calls(phase_calls.get('init', [])))
+        group_init = list(iter_phase_calls(phase_calls.get('init', [])))
+        init_timeline.extend(group_init)
+        init_owner.extend([resolved_group] * len(group_init))
         register_calls.extend(iter_phase_calls(phase_calls.get('register', [])))
         for phase in _PHASES_AFTER_INIT:
             for resolved_call in iter_phase_calls(phase_calls.get(phase, [])):
@@ -2844,6 +2864,10 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
                         )
                     )
         suite_var.lazy_alloc = True
+        owner = init_owner[max(last_init_write[dim] for dim in init_dims)]
+        if owner is not None and not any(
+                v is suite_var for v in owner.lazy_allocs):
+            owner.lazy_allocs.append(suite_var)
 
 
 def plan_lazy_allocations(
