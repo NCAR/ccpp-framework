@@ -352,9 +352,10 @@ Same pipeline; this case exercises the features `instances/` doesn’t. Read it 
 - **Register-phase dimensions** set by a scheme and then used to size module-level
   interstitials — the resolver must order phases so the dimension is known before allocation
   (`validate_init_dimensions`, called from `capgen()`).  A dimension set in the `init` phase
-  instead makes the group caps allocate the interstitial during `init` — before its first
-  `init` use, or at the end of the `init` of the group that sizes it — and only check
-  `allocated(...)` in later phases (`lazy_alloc`, `ResolvedGroup.lazy_allocs`; see the
+  instead makes the group that sizes the interstitial allocate it in its `init`, right
+  after the last write of the dimension (reallocating if the size changed; all its
+  init-written dimensions must come from that one group); every other
+  use only checks `allocated(...)` (`lazy_alloc`, `ResolvedGroup.lazy_allocs`; see the
   `init_dim_allocate` end-to-end case).
 - **Multiple suites & groups + threading** — one `ResolvedGroup` per group, dispatched by the
   suite cap’s `select case` on `group_name`.

@@ -4,6 +4,33 @@
   dependencies =
 
 [ccpp-arg-table]
+  name = use_workspace_init
+  type = scheme
+[consumer_field]
+  standard_name = consumer_filled_field
+  long_name = array sized by producer_group, filled in consumer_group init
+  units = 1
+  dimensions = (init_workspace_dimension)
+  type = real
+  kind = kind_phys
+  intent = out
+[errmsg]
+  standard_name = ccpp_error_message
+  long_name = error message for error handling in CCPP
+  units = none
+  dimensions = ()
+  type = character
+  kind = len=*
+  intent = out
+[errflg]
+  standard_name = ccpp_error_code
+  long_name = error code for error handling in CCPP
+  units = 1
+  dimensions = ()
+  type = integer
+  intent = out
+
+[ccpp-arg-table]
   name = use_workspace_run
   type = scheme
 [work_init]
@@ -22,6 +49,14 @@
   type = real
   kind = kind_phys
   intent = in
+[consumer_field]
+  standard_name = consumer_filled_field
+  long_name = array sized by producer_group, filled in consumer_group init
+  units = 1
+  dimensions = (init_workspace_dimension)
+  type = real
+  kind = kind_phys
+  intent = in
 [init_sum]
   standard_name = init_sized_field_checksum
   long_name = sum of init_sized_field
@@ -33,6 +68,14 @@
 [run_sum]
   standard_name = init_sized_run_field_checksum
   long_name = sum of init_sized_run_field
+  units = 1
+  dimensions = ()
+  type = real
+  kind = kind_phys
+  intent = out
+[consumer_sum]
+  standard_name = consumer_filled_field_checksum
+  long_name = sum of consumer_filled_field
   units = 1
   dimensions = ()
   type = real

@@ -1050,11 +1050,17 @@ class SuiteVar:
         Name of the scheme that first declared it (intent out).
     source_phase : str
     lazy_alloc : bool
-        Size is written in ``init``, so a group cap allocates it in ``init``
-        instead of ``suite_data_init_fields``: before its first ``init``
-        use, and at the end of the ``init`` of the group listed in
-        :attr:`ResolvedGroup.lazy_allocs`.  Set by
-        :func:`validate_init_dimensions`.
+        Size is written in ``init``, so instead of ``suite_data_init_fields``
+        the group that sizes it (:attr:`ResolvedGroup.lazy_allocs`)
+        allocates it in its ``init``; every other use only checks it is
+        allocated.  Set by :func:`validate_init_dimensions`.
+    lazy_alloc_group : str
+        Name of that group (for runtime error messages).
+    lazy_alloc_after : int or None
+        Index, in that group's ``init`` calls, of the last call writing a
+        dimension; the allocation goes right after it.  ``-1``: before the
+        first call (sized by the suite ``<init>`` hook).  ``None``: end of
+        ``init``.
     lazy_alloc_bounds : list of str
         Fortran bounds for that allocation, one per dimension.
     lazy_alloc_uses : dict
@@ -1073,6 +1079,8 @@ class SuiteVar:
     inst_access: str = '(1)'
     allocatable: bool = False
     lazy_alloc: bool = False
+    lazy_alloc_group: str = ''
+    lazy_alloc_after: Optional[int] = None
     lazy_alloc_bounds: List[str] = field(default_factory=list)
     lazy_alloc_uses: Dict[str, Set[str]] = field(default_factory=dict)
 
@@ -1392,11 +1400,10 @@ class ResolvedGroup:
     phase_calls: Dict[str, List[PhaseItem]] = field(default_factory=dict)
     # Module → symbols referenced by dimension lookups in this group.
     dim_uses: Dict[str, Set[str]] = field(default_factory=dict)
-    # Lazy suite vars this group allocates at the end of its ``init``: those
-    # whose size is last written in this group's ``init`` (or, for the suite
-    # ``<init>`` hook, the first group's).  Allocating there keeps every
-    # lazy allocation in ``init`` and out of the threaded ``run`` phase.
-    # Set by :func:`validate_init_dimensions`.
+    # Lazy suite vars this group allocates in its ``init`` (at
+    # :attr:`SuiteVar.lazy_alloc_after`): those whose size is last written
+    # in this group's ``init`` (or, for the suite ``<init>`` hook, the first
+    # group's).  Set by :func:`validate_init_dimensions`.
     lazy_allocs: List[SuiteVar] = field(default_factory=list)
 
 
@@ -2736,13 +2743,13 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
 
     * **Host, or ``register`` only** -- eager, in ``suite_data_init_fields``.
     * **A scheme in ``init``** -- marked :attr:`SuiteVar.lazy_alloc`; the
-      group cap allocates it just before its first ``init`` use, and at the
-      end of the ``init`` of the group that last writes its dimensions
-      (recorded in :attr:`ResolvedGroup.lazy_allocs`), so it is allocated
-      before any later phase runs.  Raises unless:
+      group that last writes its dimensions allocates it right after that
+      write (recorded in :attr:`ResolvedGroup.lazy_allocs`).  Raises unless:
 
       - every ``init`` write of the dimension precedes the first ``init``
         use of the var (suite-level ``<init>`` first, then SDF order);
+      - its ``init``-written dimensions are all written by one group
+        (the host may call groups' init in any order);
       - the var is not used in ``register`` or by the suite-level
         ``<init>``/``<final>`` schemes (the suite cap has no guard).
 
@@ -2758,19 +2765,23 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
     # std -> first (phase, scheme) writing it after init.
     written_late: Dict[str, Tuple[str, str]] = {}
     # Init calls in execution order; the suite <init> hook runs first.
-    # init_owner[i] is the group whose init runs init_timeline[i]; the
-    # suite hook is credited to the first group.
+    # init_owner[i] / init_pos[i]: the group whose init runs
+    # init_timeline[i], and the call's index in it.  The suite hook is
+    # credited to the first group, before its first call (-1).
     init_timeline = []
     init_owner = []
+    init_pos = []
     if suite_init_call is not None:
         init_timeline.append(suite_init_call)
         init_owner.append(suite_res.groups[0] if suite_res.groups else None)
+        init_pos.append(-1)
     register_calls = []
     for resolved_group in suite_res.groups:
         phase_calls = resolved_group.phase_calls
         group_init = list(iter_phase_calls(phase_calls.get('init', [])))
         init_timeline.extend(group_init)
         init_owner.extend([resolved_group] * len(group_init))
+        init_pos.extend(range(len(group_init)))
         register_calls.extend(iter_phase_calls(phase_calls.get('register', [])))
         for phase in _PHASES_AFTER_INIT:
             for resolved_call in iter_phase_calls(phase_calls.get(phase, [])):
@@ -2784,9 +2795,15 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
 
     # std -> index of its last write in init_timeline.
     last_init_write: Dict[str, int] = {}
+    # std -> {group name: first writing scheme}; the suite hook runs in
+    # ccpp_init, before any group, so it is left out.
+    init_writer_groups: Dict[str, Dict[str, str]] = {}
     for idx, resolved_call in enumerate(init_timeline):
         for std in _writes(resolved_call):
             last_init_write[std] = idx
+            if init_pos[idx] >= 0 and init_owner[idx] is not None:
+                init_writer_groups.setdefault(std, {}).setdefault(
+                    init_owner[idx].group_name, resolved_call.scheme_name)
 
     for suite_var in suite_res.suite_vars.values():
         if suite_var.allocatable or not suite_var.dimensions:
@@ -2840,6 +2857,23 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
                         )
                     )
 
+        writers: Dict[str, Tuple[str, str]] = {}   # group -> (scheme, dim)
+        for dim in init_dims:
+            for group, scheme in init_writer_groups.get(dim, {}).items():
+                writers.setdefault(group, (scheme, dim))
+        if len(writers) > 1:
+            raise CCPPError(
+                "Suite-owned variable '{var}' is sized in the init phase "
+                "by more than one group: {who}.  The host may call the "
+                "groups' init in any order, so no single group can "
+                "allocate it with a final size.{remedy}".format(
+                    var=var, remedy=remedy,
+                    who=', '.join(
+                        "'{}' (scheme '{}' writes '{}')".format(g, sc, d)
+                        for g, (sc, d) in writers.items()),
+                )
+            )
+
         first_use = next(
             (idx for idx, resolved_call in enumerate(init_timeline)
              if _references(resolved_call, var)),
@@ -2864,10 +2898,13 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
                         )
                     )
         suite_var.lazy_alloc = True
-        owner = init_owner[max(last_init_write[dim] for dim in init_dims)]
-        if owner is not None and not any(
-                v is suite_var for v in owner.lazy_allocs):
-            owner.lazy_allocs.append(suite_var)
+        last = max(last_init_write[dim] for dim in init_dims)
+        owner = init_owner[last]
+        if owner is not None:
+            suite_var.lazy_alloc_group = owner.group_name
+            suite_var.lazy_alloc_after = init_pos[last]
+            if not any(v is suite_var for v in owner.lazy_allocs):
+                owner.lazy_allocs.append(suite_var)
 
 
 def plan_lazy_allocations(

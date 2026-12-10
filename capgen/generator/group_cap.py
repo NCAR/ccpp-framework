@@ -740,6 +740,7 @@ def _emit_phase_items(
     suite_name: str = '',
     group_name: str = '',
     lazy_done: Optional[Set[str]] = None,
+    allocs_after: Optional[Dict[int, List[SuiteVar]]] = None,
 ) -> None:
     """Recursively emit Fortran for a list of :data:`PhaseItem` objects.
 
@@ -748,11 +749,15 @@ def _emit_phase_items(
     that wraps recursively-emitted children, with one fresh integer
     loop variable per nesting level.
 
-    *lazy_done*: lazy suite vars already guarded at this level.  A
-    subcycle gets a copy, since a loop may run zero times.
+    *lazy_done*: lazy suite vars already checked or allocated at this
+    level.  A subcycle gets a copy, since a loop may run zero times.
+    *allocs_after*: ``{i: [suite_var]}`` to (re)allocate right after the
+    *i*-th top-level call (``init`` only, which has no subcycles).
     """
     if lazy_done is None:
         lazy_done = set()
+    allocs_after = allocs_after or {}
+    call_idx = 0
     for item in items:
         if isinstance(item, ResolvedCall):
             _emit_one_call(
@@ -760,6 +765,9 @@ def _emit_phase_items(
                 logger=logger, suite_name=suite_name, group_name=group_name,
                 lazy_done=lazy_done,
             )
+            _emit_lazy_allocs(allocs_after.get(call_idx, []), indent,
+                              lines, lazy_done)
+            call_idx += 1
         elif isinstance(item, ResolvedSubcycle):
             counter = _loop_counter_name(depth)
             lines.append(
@@ -777,8 +785,45 @@ def _emit_phase_items(
             lines.append('')
 
 
+def _split_bound(bound: str) -> Tuple[str, str]:
+    """Split ``'lo:hi'`` (or ``'hi'``) at the top-level colon.
+
+    >>> _split_bound('a(1:2):n')
+    ('a(1:2)', 'n')
+    >>> _split_bound('n')
+    ('1', 'n')
+    """
+    depth = 0
+    for i, char in enumerate(bound):
+        if char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+        elif char == ':' and depth == 0:
+            return bound[:i], bound[i + 1:]
+    return '1', bound
+
+
+def _continued(head: str, items: List[str], sep: str, tail: str,
+               indent: str) -> List[str]:
+    """``head + sep.join(items) + tail`` on one line, or one item per
+    continuation line if that is too long."""
+    line = head + sep.join(items) + tail
+    if len(line) <= _MAX_LINE:
+        return [line]
+    lines = [head + ' &']
+    for i, item in enumerate(items):
+        end = sep.rstrip() + ' &' if i < len(items) - 1 else tail
+        lines.append('{}    {}{}'.format(indent, item, end))
+    return lines
+
+
 def _allocate_lines(suite_var: SuiteVar, indent: str) -> List[str]:
-    """Return ``if (.not. allocated(x)) allocate(x(...))`` for a lazy var.
+    """Return lines that (re)allocate a lazy var to its current bounds.
+
+    Reallocates if already allocated with other bounds: a physics re-init
+    (``physics_final`` then ``physics_init``) may set a new size, and the
+    var lives until ``ccpp_final``.
 
     Raises CCPPError if :func:`plan_lazy_allocations` was not run.
     """
@@ -791,18 +836,34 @@ def _allocate_lines(suite_var: SuiteVar, indent: str) -> List[str]:
         )
     path = suite_var.access_path
     bounds = suite_var.lazy_alloc_bounds
-    alloc = '{}  allocate({}({}))'.format(indent, path, ', '.join(bounds))
-    if len(alloc) > _MAX_LINE:
-        # One bound per continuation line.
-        alloc_lines = ['{}  allocate({}( &'.format(indent, path)]
-        for i, bound in enumerate(bounds):
-            sep = ', &' if i < len(bounds) - 1 else '))'
-            alloc_lines.append('{}      {}{}'.format(indent, bound, sep))
+    compares = []
+    for dim, bound in enumerate(bounds, start=1):
+        lower, upper = _split_bound(bound)
+        if lower != '1':
+            compares.append(('lbound({}, {})'.format(path, dim), lower))
+        compares.append(('ubound({}, {})'.format(path, dim), upper))
+    i2 = indent + '  '
+    check = '{}if ({}) then'.format(
+        i2, ' .or. '.join('{} /= {}'.format(l, r) for l, r in compares))
+    if len(check) > _MAX_LINE:
+        # One side of each comparison per continuation line.
+        check_lines = ['{}if ( &'.format(i2)]
+        for i, (lhs, rhs) in enumerate(compares):
+            end = ' .or. &' if i < len(compares) - 1 else ') then'
+            check_lines += ['{}    {} /= &'.format(i2, lhs),
+                            '{}    {}{}'.format(i2, rhs, end)]
     else:
-        alloc_lines = [alloc]
-    return (['{}if (.not. allocated({})) then'.format(indent, path)]
-            + alloc_lines
-            + ['{}end if'.format(indent)])
+        check_lines = [check]
+    return (
+        ['{}if (allocated({})) then'.format(indent, path)]
+        + check_lines
+        + ['{}  deallocate({})'.format(i2, path),
+           '{}end if'.format(i2),
+           '{}end if'.format(indent),
+           '{}if (.not. allocated({})) then'.format(indent, path)]
+        + _continued('{}allocate({}('.format(i2, path), bounds, ', ', '))', i2)
+        + ['{}end if'.format(indent)]
+    )
 
 
 def _new_lazy_vars(
@@ -823,26 +884,21 @@ def _new_lazy_vars(
     return found
 
 
-def _lazy_alloc_lines(
-    resolved_call: ResolvedCall,
+def _emit_lazy_allocs(
+    suite_vars: List[SuiteVar],
     indent: str,
-    lazy_done: Optional[Set[str]] = None,
-) -> List[str]:
-    """Return a guarded ``allocate`` for each lazy suite var in
-    *resolved_call* not yet in *lazy_done* (which it updates).
-
-    Init phase only: every later phase finds the var already allocated
-    (see :func:`_lazy_check_lines`).
-
-    Raises CCPPError if :func:`plan_lazy_allocations` was not run.
-    """
-    if lazy_done is None:
-        lazy_done = set()
-    lines: List[str] = []
-    for suite_var in _new_lazy_vars(resolved_call, lazy_done):
-        lines.append('{}! Sized in init: allocate on first use.'.format(indent))
+    lines: List[str],
+    lazy_done: Set[str],
+) -> None:
+    """Append the (re)allocation of each of *suite_vars*, whose size has
+    just been set, and add them to *lazy_done*."""
+    if not suite_vars:
+        return
+    lines.append('{}! Sized above: (re)allocate.'.format(indent))
+    for suite_var in suite_vars:
         lines.extend(_allocate_lines(suite_var, indent))
-    return lines
+        lazy_done.add(suite_var.standard_name)
+    lines.append('')
 
 
 def _lazy_check_lines(
@@ -853,11 +909,12 @@ def _lazy_check_lines(
     errmsg_local: Optional[str],
 ) -> List[str]:
     """Return an error check for each lazy suite var in *resolved_call*
-    not yet in *lazy_done* (which it updates), for phases after ``init``.
+    not yet in *lazy_done* (which it updates).
 
-    The var is allocated in ``init``; this only reads its allocation
-    status, so it is safe in a threaded ``run``.  It fires when the host
-    skips the ``init`` of the group that sizes the var.  Omitted when the
+    Only the sizing group's ``init`` allocates; every other use, in any
+    phase or group, checks.  It reads only the allocation status, so it is
+    safe in a threaded ``run``.  It fires when the sizing group's ``init``
+    has not run (e.g. per-group init out of SDF order).  Omitted when the
     host has no ``ccpp_error_code``/``ccpp_error_message``.
     """
     if lazy_done is None:
@@ -867,17 +924,37 @@ def _lazy_check_lines(
         return []
     lines: List[str] = []
     for suite_var in new_vars:
+        where = ("the init of group '{}'".format(suite_var.lazy_alloc_group)
+                 if suite_var.lazy_alloc_group else 'init')
+        msg = ("scheme '{}' needs suite variable '{}', which is allocated "
+               "in {}; it has not run".format(
+                   resolved_call.scheme_name, suite_var.standard_name, where))
+        lines += ['{}if (.not. allocated({})) then'.format(
+            indent, suite_var.access_path)]
+        lines += _string_assign_lines(errmsg_local, msg, indent + '  ')
         lines += [
-            '{}if (.not. allocated({})) then'.format(
-                indent, suite_var.access_path),
-            "{}  {} = \"scheme '{}' needs suite variable '{}', which is "
-            "allocated in init; init has not run\"".format(
-                indent, errmsg_local, resolved_call.scheme_name,
-                suite_var.standard_name),
             '{}  {} = 1'.format(indent, errflg_local),
             '{}  return'.format(indent),
             '{}end if'.format(indent),
         ]
+    return lines
+
+
+def _string_assign_lines(target: str, text: str, indent: str,
+                         chunk: int = 80) -> List[str]:
+    """``target = "text"``, split into ``// &`` pieces to fit the line limit.
+
+    >>> _string_assign_lines('m', 'ab', '  ')
+    ['  m = "ab"']
+    >>> _string_assign_lines('m', 'abcd', '  ', chunk=2)
+    ['  m = "ab" // &', '      "cd"']
+    """
+    pieces = [text[i:i + chunk] for i in range(0, len(text), chunk)] or ['']
+    lines = []
+    for i, piece in enumerate(pieces):
+        head = '{}{} = '.format(indent, target) if i == 0 else indent + '    '
+        tail = ' // &' if i < len(pieces) - 1 else ''
+        lines.append('{}"{}"{}'.format(head, piece, tail))
     return lines
 
 
@@ -901,14 +978,10 @@ def _emit_one_call(
     This covers group-cap calls AND the suite-level ``<init>``/``<final>``
     hooks, which share this emitter (see ``suite_cap.py``).
     """
-    # Pre-call: lazy suite vars (sized in init).  Init allocates them on
-    # first use; later phases only check they were allocated, so no
-    # ``allocate`` ever runs in the (possibly threaded) run phase.
-    if phase == 'init':
-        lines.extend(_lazy_alloc_lines(resolved_call, indent, lazy_done))
-    else:
-        lines.extend(_lazy_check_lines(
-            resolved_call, indent, lazy_done, errflg_local, errmsg_local))
+    # Pre-call: lazy suite vars (sized in init) must already be allocated;
+    # only the sizing group's init allocates them (_emit_lazy_allocs).
+    lines.extend(_lazy_check_lines(
+        resolved_call, indent, lazy_done, errflg_local, errmsg_local))
 
     # Pre-call: runtime guard for any non-optional arg whose host declares
     # ``active = (...)``.  Emitted before transforms so an inactive-but-required
@@ -1176,8 +1249,21 @@ def _generate_phase_subroutine(
     # Transforms are logged inside _emit_one_call (same text as the inline
     # cap comments), so group caps and suite <init>/<final> hooks share one
     # code path.
-    # Lazy vars allocated (init) or checked (later phases) at the top level.
+    # Lazy vars checked (or, in the sizing group's init, allocated) at
+    # the top level.  Init allocates each right after its last size write:
+    # before the first call (-1) if the suite <init> hook sized it, at the
+    # end if no position was recorded.
     lazy_done: Set[str] = set()
+    allocs_after: Dict[int, List[SuiteVar]] = {}
+    if phase == 'init':
+        n_calls = len(list(iter_phase_calls(phase_items)))
+        for suite_var in lazy_allocs:
+            after = suite_var.lazy_alloc_after
+            if after is None or after >= n_calls:
+                after = n_calls - 1
+            allocs_after.setdefault(after, []).append(suite_var)
+        _emit_lazy_allocs(allocs_after.pop(-1, []), call_indent, lines,
+                          lazy_done)
     _emit_phase_items(
         phase_items, call_indent, lines, depth=1,
         phase=phase,
@@ -1185,21 +1271,8 @@ def _generate_phase_subroutine(
         errmsg_local=errmsg_local,
         logger=logger, suite_name=suite_name, group_name=group_name,
         lazy_done=lazy_done,
+        allocs_after=allocs_after,
     )
-
-    # ---- end of init: allocate the lazy vars this group sizes ----------
-    # Their size is final once this group's init has run.  Allocating
-    # here, not at first use, keeps ``allocate`` out of later phases.
-    # Skip any this init already allocated at top level.
-    end_allocs = [sv for sv in lazy_allocs
-                  if sv.standard_name not in lazy_done]
-    if phase == 'init' and end_allocs:
-        lines.append(
-            '{}! Sized in this init: allocate for later phases.'.format(
-                call_indent))
-        for suite_var in end_allocs:
-            lines.extend(_allocate_lines(suite_var, call_indent))
-        lines.append('')
 
     # ---- post-call state transitions ------------------------------------
     if phase == 'init':

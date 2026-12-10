@@ -9,6 +9,7 @@ Tests are organized as:
 
 import doctest
 import os
+import re
 import sys
 import tempfile
 import types
@@ -56,7 +57,9 @@ from generator.group_cap import (
     _log_one_transform,
     _emit_one_call,
     _emit_phase_items,
-    _lazy_alloc_lines,
+    _allocate_lines,
+    _emit_lazy_allocs,
+    _string_assign_lines,
     _lazy_check_lines,
     write_group_cap,
 )
@@ -5628,10 +5631,11 @@ def _vid_sr(groups, suite_vars, suite_init_call=None, suite_final_call=None):
     """groups: [{phase: [(scheme, [(std, intent)])]}] in SDF order;
     suite_vars: [(std, allocatable, dims)]."""
     grps = []
-    for phases in groups:
+    for gi, phases in enumerate(groups):
         pc = {phase: [_vid_call(sch, phase, args) for sch, args in calls]
               for phase, calls in phases.items()}
-        grps.append(types.SimpleNamespace(phase_calls=pc, lazy_allocs=[]))
+        grps.append(types.SimpleNamespace(group_name='g{}'.format(gi),
+                                          phase_calls=pc, lazy_allocs=[]))
     svs = {s: types.SimpleNamespace(standard_name=s, allocatable=a,
                                     dimensions=d, lazy_alloc=False)
            for s, a, d in suite_vars}
@@ -5728,7 +5732,7 @@ class TestValidateInitDimensions(unittest.TestCase):
                       {'init': [('p', [('myarr', 'out')])]}], _VID_VARS)
         self.assertTrue(self._lazy(sr))
 
-    # ---- which group allocates it at the end of its init ----
+    # ---- which group allocates it, and after which init call ----
 
     def _owners(self, sr):
         myarr = sr.suite_vars['myarr']
@@ -5742,12 +5746,36 @@ class TestValidateInitDimensions(unittest.TestCase):
         self.assertTrue(self._lazy(sr))
         self.assertEqual(self._owners(sr), [False, True])
 
-    def test_owner_is_last_writer_group(self):
+    # ---- sized by one group only ----
+
+    def test_same_dim_written_by_two_groups_raises(self):
         sr = _vid_sr([{'init': [('w1', [('mydim', 'out')])]},
                       {'init': [('w2', [('mydim', 'inout')])]},
                       {'run': [('p', [('myarr', 'out')])]}], _VID_VARS)
+        with self.assertRaisesRegex(
+                CCPPError, "(?s)'myarr'.*more than one group.*"
+                           "'g0' \\(scheme 'w1'.*'g1' \\(scheme 'w2'.*allocatable"):
+            validate_init_dimensions(sr)
+        self.assertFalse(sr.suite_vars['myarr'].lazy_alloc)
+
+    def test_dims_from_two_groups_raises(self):
+        sr = _vid_sr([{'init': [('w1', [('hostdim', 'inout')])]},
+                      {'init': [('x', []), ('w2', [('mydim', 'out')])]},
+                      {'run': [('p', [('myarr', 'out')])]}],
+                     [('mydim', False, []),
+                      ('myarr', False, ['hostdim', 'mydim'])])
+        with self.assertRaisesRegex(
+                CCPPError, "'g0' \\(scheme 'w1' writes 'hostdim'\\), "
+                           "'g1' \\(scheme 'w2' writes 'mydim'\\)"):
+            validate_init_dimensions(sr)
+
+    def test_suite_hook_and_one_group_is_lazy(self):
+        # The hook runs in ccpp_init, before any group: not a second sizer.
+        sr = _vid_sr([{'run': [('p', [('myarr', 'out')])]},
+                      {'init': [('w', [('mydim', 'inout')])]}], _VID_VARS,
+                     suite_init_call=_vid_call('hook', 'init', [('mydim', 'out')]))
         validate_init_dimensions(sr)
-        self.assertEqual(self._owners(sr), [False, True, False])
+        self.assertEqual(self._position(sr), ('g1', 0))
 
     def test_owner_of_suite_hook_dim_is_first_group(self):
         sr = _vid_sr([{'run': [('p', [('myarr', 'out')])]},
@@ -5755,6 +5783,40 @@ class TestValidateInitDimensions(unittest.TestCase):
                      suite_init_call=_vid_call('hook', 'init', [('mydim', 'out')]))
         validate_init_dimensions(sr)
         self.assertEqual(self._owners(sr), [True, False])
+
+    def _position(self, sr):
+        myarr = sr.suite_vars['myarr']
+        return myarr.lazy_alloc_group, myarr.lazy_alloc_after
+
+    def test_position_is_last_dim_write(self):
+        sr = _vid_sr([{'init': [('a', []), ('w1', [('mydim', 'out')]),
+                                ('w2', [('mydim', 'inout')]), ('b', []),
+                                ('p', [('myarr', 'out')])]}], _VID_VARS)
+        validate_init_dimensions(sr)
+        self.assertEqual(self._position(sr), ('g0', 2))
+
+    def test_position_with_two_dims_from_one_group(self):
+        sr = _vid_sr([{'init': [('w1', [('hostdim', 'inout')])]},
+                      {'init': [('x', []), ('w2', [('mydim', 'out')]),
+                                ('w3', [('hostdim', 'inout')])]},
+                      {'run': [('p', [('myarr', 'out')])]}],
+                     [('mydim', False, []),
+                      ('myarr', False, ['hostdim', 'mydim'])])
+        with self.assertRaises(CCPPError):   # g0 also writes hostdim
+            validate_init_dimensions(sr)
+        sr = _vid_sr([{'init': [('x', []), ('w2', [('mydim', 'out')]),
+                                ('w3', [('hostdim', 'inout')])]},
+                      {'run': [('p', [('myarr', 'out')])]}],
+                     [('mydim', False, []),
+                      ('myarr', False, ['hostdim', 'mydim'])])
+        validate_init_dimensions(sr)
+        self.assertEqual(self._position(sr), ('g0', 2))
+
+    def test_position_of_suite_hook_dim_is_before_first_call(self):
+        sr = _vid_sr([{'init': [('p', [('myarr', 'out')])]}], _VID_VARS,
+                     suite_init_call=_vid_call('hook', 'init', [('mydim', 'out')]))
+        validate_init_dimensions(sr)
+        self.assertEqual(self._position(sr), ('g0', -1))
 
     def test_owner_recorded_once(self):
         sr = _vid_sr([{'init': [('w', [('mydim', 'out')])],
@@ -5870,8 +5932,21 @@ class TestPlanLazyAllocations(unittest.TestCase):
             plan_lazy_allocations(types.SimpleNamespace(suite_vars=svs), {})
 
 
+def _join_continued(lines):
+    """Join Fortran ``&`` continuation lines (for layout-independent checks)."""
+    out = []
+    for line in lines:
+        if out and out[-1].endswith('&'):
+            prev = out.pop()[:-1].rstrip()
+            sep = '' if prev.endswith('(') else ' '
+            out.append(prev + sep + line.strip())
+        else:
+            out.append(line)
+    return out
+
+
 class TestLazyAllocEmission(unittest.TestCase):
-    """Guarded allocate emitted by the group cap."""
+    """Allocation and checks emitted for lazy suite vars."""
 
     @staticmethod
     def _call(scheme, suite_vars):
@@ -5879,79 +5954,80 @@ class TestLazyAllocEmission(unittest.TestCase):
         return ResolvedCall(scheme_name=scheme, phase='run', args=args)
 
     @staticmethod
-    def _sv(local, bounds, lazy=True):
+    def _sv(local, bounds, lazy=True, group='sizer'):
         return SuiteVar(standard_name=local, local_name=local, type_='real',
                         kind='', units='1', dimensions=['d'] * len(bounds),
                         source_scheme='s', source_phase='init',
                         inst_access='(inst)', lazy_alloc=lazy,
-                        lazy_alloc_bounds=bounds)
+                        lazy_alloc_group=group, lazy_alloc_bounds=bounds)
 
-    def test_guard_lines(self):
-        lines = _lazy_alloc_lines(
-            self._call('a', [self._sv('x', ['nlev', 'ccpp_suite_data(inst)%nw']),
-                             self._sv('y', ['n'], lazy=False)]), '  ')
-        self.assertEqual(lines[1:], [
-            '  if (.not. allocated(ccpp_suite_data(inst)%x)) then',
-            '    allocate(ccpp_suite_data(inst)%x(nlev, ccpp_suite_data(inst)%nw))',
+    # ---- (re)allocation ----
+
+    def test_reallocate_lines(self):
+        x = 'ccpp_suite_data(inst)%x'
+        lines = _allocate_lines(
+            self._sv('x', ['nlev', 'ccpp_suite_data(inst)%nw']), '  ')
+        self.assertEqual(_join_continued(lines), [
+            '  if (allocated({})) then'.format(x),
+            '    if (ubound({x}, 1) /= nlev .or. ubound({x}, 2) /= '
+            'ccpp_suite_data(inst)%nw) then'.format(x=x),
+            '      deallocate({})'.format(x),
+            '    end if',
+            '  end if',
+            '  if (.not. allocated({})) then'.format(x),
+            '    allocate({}(nlev, ccpp_suite_data(inst)%nw))'.format(x),
             '  end if',
         ])
 
-    def test_long_allocate_is_continued(self):
+    def test_explicit_lower_bound_is_checked(self):
+        lines = _allocate_lines(self._sv('x', ['0:n']), '  ')
+        self.assertIn('    if (lbound(ccpp_suite_data(inst)%x, 1) /= 0 .or. '
+                      'ubound(ccpp_suite_data(inst)%x, 1) /= n) then', lines)
+        self.assertIn('    allocate(ccpp_suite_data(inst)%x(0:n))', lines)
+
+    def test_long_lines_are_continued(self):
         long_bound = 'ccpp_suite_data(inst)%' + 'n' * 60
-        lines = _lazy_alloc_lines(
-            self._call('a', [self._sv('x', [long_bound, long_bound])]), '    ')
+        lines = _allocate_lines(self._sv('x', [long_bound, long_bound]), '    ')
         self.assertTrue(all(len(l) <= 132 for l in lines), lines)
-        self.assertTrue(lines[2].endswith('( &'))
-        self.assertTrue(lines[-2].endswith('))'))
+        self.assertIn('      if ( &', lines)
+        self.assertIn('      allocate(ccpp_suite_data(inst)%x( &', lines)
 
     def test_missing_bounds_is_internal_error(self):
         with self.assertRaisesRegex(CCPPError, 'plan_lazy_allocations'):
-            _lazy_alloc_lines(self._call('a', [self._sv('x', [])]), '  ')
+            _allocate_lines(self._sv('x', []), '  ')
 
-    def test_one_guard_per_level_and_fresh_inside_subcycle(self):
-        # One guard per level; a loop may run zero times, so a guard inside
-        # it does not cover later calls.
-        x = self._sv('x', ['n'])
-        z = self._sv('z', ['n'])
-        items = [
-            ResolvedSubcycle(loop='2', loop_std_name='',
-                             calls=[self._call('in_loop', [z])]),
-            self._call('first', [x]),
-            self._call('second', [x]),
-            self._call('after_loop', [z]),
-        ]
-        import generator.group_cap as gc
-        orig = gc._emit_one_call
-        emitted = []
+    def test_emit_lazy_allocs_marks_done(self):
+        done, lines = set(), []
+        _emit_lazy_allocs([self._sv('x', ['n'])], '  ', lines, done)
+        self.assertEqual(done, {'x'})
+        self.assertIn('    allocate(ccpp_suite_data(inst)%x(n))', lines)
+        lines = []
+        _emit_lazy_allocs([], '  ', lines, done)
+        self.assertEqual(lines, [])
 
-        def fake(call, indent, lines, *a, lazy_done=None, **k):
-            lines.extend(_lazy_alloc_lines(call, indent, lazy_done))
-            emitted.append(call.scheme_name)
-        gc._emit_one_call = fake
-        try:
-            lines = []
-            _emit_phase_items(items, '  ', lines, depth=1)
-        finally:
-            gc._emit_one_call = orig
-        allocs = [l.strip() for l in lines if 'allocate(' in l and 'allocated' not in l]
-        self.assertEqual(allocs, [
-            'allocate(ccpp_suite_data(inst)%z(n))',   # inside the loop
-            'allocate(ccpp_suite_data(inst)%x(n))',   # first top-level use
-            'allocate(ccpp_suite_data(inst)%z(n))',   # after the loop
-        ])
-
-    # ---- after init: check only, never allocate ----
+    # ---- checks: every use outside the allocation site ----
 
     def test_check_lines_read_only(self):
-        lines = _lazy_check_lines(
+        lines = _join_continued(_lazy_check_lines(
             self._call('user', [self._sv('x', ['n'])]), '  ', set(),
-            'errflg', 'errmsg')
+            'errflg', 'errmsg'))
         self.assertEqual(lines[0],
                          '  if (.not. allocated(ccpp_suite_data(inst)%x)) then')
-        self.assertIn("scheme 'user' needs suite variable 'x'", lines[1])
-        self.assertEqual([l.strip() for l in lines[2:]],
+        msg = ''.join(re.findall(r'"([^"]*)"', '\n'.join(lines)))
+        self.assertIn("scheme 'user' needs suite variable 'x'", msg)
+        self.assertIn("the init of group 'sizer'", msg)
+        self.assertEqual([l.strip() for l in lines[-3:]],
                          ['errflg = 1', 'return', 'end if'])
         self.assertFalse(any('allocate(' in l for l in lines))
+
+    def test_check_message_fits_line_limit(self):
+        # Fortran local names are at most 63 characters; standard names
+        # and group names can be longer.
+        sv = self._sv('x' * 63, ['n'], group='g' * 60)
+        sv.standard_name = 'y' * 90
+        lines = _lazy_check_lines(self._call('s' * 60, [sv]), '      ', set(),
+                                  'errflg', 'errmsg')
+        self.assertTrue(all(len(l) <= 132 for l in lines), lines)
 
     def test_check_lines_once_per_level(self):
         x = self._sv('x', ['n'])
@@ -5966,9 +6042,68 @@ class TestLazyAllocEmission(unittest.TestCase):
             self._call('a', [self._sv('x', ['n'])]), '  ', set(), None, None),
             [])
 
+    def test_string_assign_lines(self):
+        self.assertEqual(_string_assign_lines('m', 'abcde', '  ', chunk=2),
+                         ['  m = "ab" // &', '      "cd" // &', '      "e"'])
+
+    def test_fresh_check_inside_subcycle(self):
+        # A loop may run zero times, so a check inside it does not cover
+        # later calls at the outer level.
+        x = self._sv('x', ['n'])
+        z = self._sv('z', ['n'])
+        items = [
+            ResolvedSubcycle(loop='2', loop_std_name='',
+                             calls=[self._call('in_loop', [z])]),
+            self._call('first', [x]),
+            self._call('second', [x]),
+            self._call('after_loop', [z]),
+        ]
+        import generator.group_cap as gc
+        orig = gc._emit_one_call
+
+        def fake(call, indent, lines, *a, lazy_done=None, **k):
+            lines.extend(_lazy_check_lines(call, indent, lazy_done, 'f', 'm'))
+        gc._emit_one_call = fake
+        try:
+            lines = []
+            _emit_phase_items(items, '  ', lines, depth=1)
+        finally:
+            gc._emit_one_call = orig
+        checks = [l.strip() for l in lines if 'if (.not. allocated(' in l]
+        self.assertEqual(checks, [
+            'if (.not. allocated(ccpp_suite_data(inst)%z)) then',  # in loop
+            'if (.not. allocated(ccpp_suite_data(inst)%x)) then',  # first use
+            'if (.not. allocated(ccpp_suite_data(inst)%z)) then',  # after loop
+        ])
+
+    def test_allocs_after_call_index(self):
+        # Allocated right after call 0; call 1 then needs no check.
+        x = self._sv('x', ['n'])
+        items = [self._call('sizer', []), self._call('user', [x])]
+        import generator.group_cap as gc
+        orig = gc._emit_one_call
+
+        def fake(call, indent, lines, *a, lazy_done=None, **k):
+            lines.extend(_lazy_check_lines(call, indent, lazy_done, 'f', 'm'))
+            lines.append('{}call {}'.format(indent, call.scheme_name))
+        gc._emit_one_call = fake
+        try:
+            lines = []
+            _emit_phase_items(items, '  ', lines, depth=1,
+                              allocs_after={0: [x]})
+        finally:
+            gc._emit_one_call = orig
+        text = '\n'.join(lines)
+        self.assertLess(text.index('call sizer'),
+                        text.index('allocate(ccpp_suite_data(inst)%x(n))'))
+        self.assertLess(text.index('allocate(ccpp_suite_data(inst)%x(n))'),
+                        text.index('call user'))
+        self.assertNotIn('needs suite variable', text)
+
 
 class TestLazyAllocGroupCap(unittest.TestCase):
-    """Lazy vars in a generated group cap: allocated only in init."""
+    """Lazy vars in a generated group cap: allocated only by the sizing
+    group's init; every other use is checked."""
 
     def setUp(self):
         hd = _load_full_host_dict()
@@ -5981,7 +6116,7 @@ class TestLazyAllocGroupCap(unittest.TestCase):
             kind='', units='1', dimensions=['lazy_dim'],
             source_scheme='s', source_phase='init',
             suite_module_name='ccpp_test_simple_data',
-            inst_access='(1)', lazy_alloc=True,
+            inst_access='(1)', lazy_alloc=True, lazy_alloc_group='physics',
             lazy_alloc_bounds=['nlazy'],
             lazy_alloc_uses={'lazy_dim_mod': {'nlazy'}})
 
@@ -5990,32 +6125,54 @@ class TestLazyAllocGroupCap(unittest.TestCase):
         start = text.index('subroutine physics_{}('.format(phase))
         return text[start:text.index('end subroutine physics_{}'.format(phase))]
 
-    def test_end_of_init_allocation(self):
+    def _init_call_names(self):
+        return [c.scheme_name + '_init'
+                for c in iter_phase_calls(self.group.phase_calls['init'])]
+
+    def test_allocated_after_sizing_call(self):
+        self.lazy.lazy_alloc_after = 0
         self.group.lazy_allocs = [self.lazy]
         lines = _generate_group_cap('test_simple', 'physics', self.group, self.hd)
         init = self._subroutine(lines, 'init')
         alloc = init.index('allocate(ccpp_suite_data(1)%lz(nlazy))')
+        self.assertLess(init.index('call ' + self._init_call_names()[0]), alloc)
         self.assertLess(alloc, init.index(') = CCPP_GROUP_INITIALIZED'))
-        self.assertIn('if (.not. allocated(ccpp_suite_data(1)%lz)) then', init)
+        self.assertIn('deallocate(ccpp_suite_data(1)%lz)', init)
         for phase in ('timestep_init', 'run', 'timestep_final', 'final'):
             self.assertNotIn('%lz', self._subroutine(lines, phase))
         text = '\n'.join(lines)
         self.assertIn('use lazy_dim_mod, only: nlazy', text)
         self.assertRegex(text, r'use ccpp_test_simple_data, only: .*ccpp_suite_data')
 
-    def test_end_of_init_skips_var_allocated_at_first_use(self):
+    def test_hook_sized_allocated_before_first_call(self):
+        self.lazy.lazy_alloc_after = -1
+        self.group.lazy_allocs = [self.lazy]
+        init = self._subroutine(_generate_group_cap(
+            'test_simple', 'physics', self.group, self.hd), 'init')
+        self.assertLess(init.index('allocate(ccpp_suite_data(1)%lz(nlazy))'),
+                        init.index('call ' + self._init_call_names()[0]))
+
+    def test_no_position_allocates_at_end(self):
+        self.group.lazy_allocs = [self.lazy]   # lazy_alloc_after is None
+        init = self._subroutine(_generate_group_cap(
+            'test_simple', 'physics', self.group, self.hd), 'init')
+        self.assertLess(init.index('call ' + self._init_call_names()[-1]),
+                        init.index('allocate(ccpp_suite_data(1)%lz(nlazy))'))
+
+    def test_non_sizing_group_init_only_checks(self):
+        # Another group's init uses the var: check, never allocate.
         init_call = next(iter_phase_calls(self.group.phase_calls['init']))
         init_call.args[0].suite_var = self.lazy
-        self.group.lazy_allocs = [self.lazy]
+        self.lazy.lazy_alloc_group = 'other_group'
         lines = _generate_group_cap('test_simple', 'physics', self.group, self.hd)
-        init = self._subroutine(lines, 'init')
-        self.assertEqual(init.count('allocate(ccpp_suite_data(1)%lz(nlazy))'), 1)
-        self.assertIn('allocate on first use', init)
-        self.assertNotIn('allocate for later phases', init)
+        init = '\n'.join(_join_continued(self._subroutine(lines, 'init').split('\n')))
+        self.assertIn('if (.not. allocated(ccpp_suite_data(1)%lz)) then', init)
+        self.assertIn("the init of group 'other_group'", init)
+        self.assertNotIn('allocate(ccpp_suite_data(1)%lz', init)
 
     def test_no_lazy_allocs_no_block(self):
         lines = _generate_group_cap('test_simple', 'physics', self.group, self.hd)
-        self.assertNotIn('allocate for later phases', '\n'.join(lines))
+        self.assertNotIn('(re)allocate', '\n'.join(lines))
 
     def test_run_use_is_checked_not_allocated(self):
         run_call = next(iter_phase_calls(self.group.phase_calls['run']))
