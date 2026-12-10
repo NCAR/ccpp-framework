@@ -1053,7 +1053,7 @@ class SuiteVar:
         Size is written in ``init``, so instead of ``suite_data_init_fields``
         the group that sizes it (:attr:`ResolvedGroup.lazy_allocs`)
         allocates it in its ``init``; every other use only checks it is
-        allocated.  Set by :func:`validate_init_dimensions`.
+        allocated.  Set by :func:`plan_lazy_allocations`.
     lazy_alloc_group : str
         Name of that group (for runtime error messages).
     lazy_alloc_after : int or None
@@ -1065,7 +1065,7 @@ class SuiteVar:
         Fortran bounds for that allocation, one per dimension.
     lazy_alloc_uses : dict
         ``{module: {symbol}}`` needed by the bounds.  Both set by
-        :func:`plan_lazy_allocations`.
+        :func:`plan_lazy_allocations`, as are the two fields above.
     """
     standard_name: str
     local_name: str
@@ -1403,7 +1403,7 @@ class ResolvedGroup:
     # Lazy suite vars this group allocates in its ``init`` (at
     # :attr:`SuiteVar.lazy_alloc_after`): those whose size is last written
     # in this group's ``init`` (or, for the suite ``<init>`` hook, the first
-    # group's).  Set by :func:`validate_init_dimensions`.
+    # group's).  Set by :func:`plan_lazy_allocations`.
     lazy_allocs: List[SuiteVar] = field(default_factory=list)
 
 
@@ -2736,15 +2736,18 @@ def _references(resolved_call, std_name: str) -> bool:
     return any(arg.standard_name == std_name for arg in resolved_call.args)
 
 
-def validate_init_dimensions(suite_res: SuiteResolution) -> None:
+def validate_init_dimensions(
+    suite_res: SuiteResolution,
+) -> Dict[str, Tuple[str, Optional[int]]]:
     """Decide who allocates each non-allocatable, dimensioned suite var.
+
+    Changes nothing; :func:`plan_lazy_allocations` applies the result.
 
     By where its dimensions are set:
 
     * **Host, or ``register`` only** -- eager, in ``suite_data_init_fields``.
-    * **A scheme in ``init``** -- marked :attr:`SuiteVar.lazy_alloc`; the
-      group that last writes its dimensions allocates it right after that
-      write (recorded in :attr:`ResolvedGroup.lazy_allocs`).  Raises unless:
+    * **A scheme in ``init``** -- lazy: the group that last writes its
+      dimensions allocates it right after that write.  Raises unless:
 
       - every ``init`` write of the dimension precedes the first ``init``
         use of the var (suite-level ``<init>`` first, then SDF order);
@@ -2758,9 +2761,14 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
 
     Only scheme writes are seen; a host driver that changes a host
     dimension is invisible here.
+
+    Returns ``{standard_name: (group, after)}`` for the lazy vars, where
+    *group* allocates it after its *after*-th ``init`` call (see
+    :attr:`SuiteVar.lazy_alloc_after`); ``('', None)`` if there are no
+    groups.
     """
-    suite_init_call = getattr(suite_res, 'suite_init_call', None)
-    suite_final_call = getattr(suite_res, 'suite_final_call', None)
+    suite_init_call = suite_res.suite_init_call
+    suite_final_call = suite_res.suite_final_call
 
     # std -> first (phase, scheme) writing it after init.
     written_late: Dict[str, Tuple[str, str]] = {}
@@ -2805,6 +2813,7 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
                 init_writer_groups.setdefault(std, {}).setdefault(
                     init_owner[idx].group_name, resolved_call.scheme_name)
 
+    lazy: Dict[str, Tuple[str, Optional[int]]] = {}
     for suite_var in suite_res.suite_vars.values():
         if suite_var.allocatable or not suite_var.dimensions:
             continue
@@ -2897,26 +2906,37 @@ def validate_init_dimensions(suite_res: SuiteResolution) -> None:
                             remedy=remedy,
                         )
                     )
-        suite_var.lazy_alloc = True
         last = max(last_init_write[dim] for dim in init_dims)
         owner = init_owner[last]
-        if owner is not None:
-            suite_var.lazy_alloc_group = owner.group_name
-            suite_var.lazy_alloc_after = init_pos[last]
-            if not any(v is suite_var for v in owner.lazy_allocs):
-                owner.lazy_allocs.append(suite_var)
+        lazy[var] = ((owner.group_name, init_pos[last]) if owner is not None
+                     else ('', None))
+    return lazy
 
 
 def plan_lazy_allocations(
     suite_res: SuiteResolution,
     host_dict: Dict[str, HostVarEntry],
 ) -> None:
-    """Set :attr:`SuiteVar.lazy_alloc_bounds` and ``lazy_alloc_uses`` for
-    each lazy suite var.  Run after :func:`validate_init_dimensions`.
+    """Mark the suite vars sized in ``init`` as lazy and plan their
+    allocation.
 
-    Raises CCPPError if a bound is a control variable or unresolvable.
+    Runs :func:`validate_init_dimensions`, then sets the ``lazy_alloc*``
+    fields of :class:`SuiteVar` and fills :attr:`ResolvedGroup.lazy_allocs`.
+
+    Raises CCPPError if validation fails, or if a bound is a control
+    variable or unresolvable.
     """
     suite_vars = suite_res.suite_vars
+    groups = {g.group_name: g for g in suite_res.groups}
+    for std, (group, after) in validate_init_dimensions(suite_res).items():
+        suite_var = suite_vars[std]
+        suite_var.lazy_alloc = True
+        suite_var.lazy_alloc_group = group
+        suite_var.lazy_alloc_after = after
+        owner = groups.get(group)
+        if owner is not None and not any(v is suite_var
+                                         for v in owner.lazy_allocs):
+            owner.lazy_allocs.append(suite_var)
     for suite_var in suite_vars.values():
         if not suite_var.lazy_alloc:
             continue

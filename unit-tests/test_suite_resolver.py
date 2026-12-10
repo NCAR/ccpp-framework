@@ -5633,14 +5633,14 @@ def _vid_sr(groups, suite_vars, suite_init_call=None, suite_final_call=None):
     for gi, phases in enumerate(groups):
         pc = {phase: [_vid_call(sch, phase, args) for sch, args in calls]
               for phase, calls in phases.items()}
-        grps.append(types.SimpleNamespace(group_name='g{}'.format(gi),
-                                          phase_calls=pc, lazy_allocs=[]))
-    svs = {s: types.SimpleNamespace(standard_name=s, allocatable=a,
-                                    dimensions=d, lazy_alloc=False)
+        grps.append(ResolvedGroup(group_name='g{}'.format(gi), phase_calls=pc))
+    svs = {s: SuiteVar(standard_name=s, local_name=s, type_='real', kind='',
+                       units='1', dimensions=d, source_scheme='s',
+                       source_phase='init', allocatable=a)
            for s, a, d in suite_vars}
-    return types.SimpleNamespace(groups=grps, suite_vars=svs,
-                                 suite_init_call=suite_init_call,
-                                 suite_final_call=suite_final_call)
+    return SuiteResolution(suite_name='s', groups=grps, suite_vars=svs,
+                           suite_init_call=suite_init_call,
+                           suite_final_call=suite_final_call)
 
 
 _VID_VARS = [('mydim', False, []), ('myarr', False, ['mydim'])]
@@ -5650,8 +5650,7 @@ class TestValidateInitDimensions(unittest.TestCase):
     """rrtmgp pint_day OOM regression, plus lazy allocation."""
 
     def _lazy(self, sr):
-        validate_init_dimensions(sr)
-        return sr.suite_vars['myarr'].lazy_alloc
+        return 'myarr' in validate_init_dimensions(sr)
 
     # ---- written after init: error ----
 
@@ -5711,8 +5710,9 @@ class TestValidateInitDimensions(unittest.TestCase):
         sr = _vid_sr([{'init': [('w', [('mydim', 'out')])],
                        'run': [('p', [('myarr', 'out')])],
                        'final': [('c', [('myarr', 'in')])]}], _VID_VARS)
-        self.assertTrue(self._lazy(sr))
-        self.assertFalse(sr.suite_vars['mydim'].lazy_alloc)  # scalar
+        lazy = validate_init_dimensions(sr)
+        self.assertIn('myarr', lazy)
+        self.assertNotIn('mydim', lazy)   # scalar
 
     def test_init_dim_used_later_in_init_is_lazy(self):
         sr = _vid_sr([{'init': [('w', [('mydim', 'out')]),
@@ -5734,8 +5734,8 @@ class TestValidateInitDimensions(unittest.TestCase):
     # ---- which group allocates it, and after which init call ----
 
     def _owners(self, sr):
-        myarr = sr.suite_vars['myarr']
-        return [any(v is myarr for v in g.lazy_allocs) for g in sr.groups]
+        group = validate_init_dimensions(sr).get('myarr', (None,))[0]
+        return [g.group_name == group for g in sr.groups]
 
     def test_owner_is_group_writing_dim(self):
         # Used only in group 0's run; sized in group 1's init.  Group 1
@@ -5784,8 +5784,7 @@ class TestValidateInitDimensions(unittest.TestCase):
         self.assertEqual(self._owners(sr), [True, False])
 
     def _position(self, sr):
-        myarr = sr.suite_vars['myarr']
-        return myarr.lazy_alloc_group, myarr.lazy_alloc_after
+        return validate_init_dimensions(sr)['myarr']
 
     def test_position_is_last_dim_write(self):
         sr = _vid_sr([{'init': [('a', []), ('w1', [('mydim', 'out')]),
@@ -5817,12 +5816,31 @@ class TestValidateInitDimensions(unittest.TestCase):
         validate_init_dimensions(sr)
         self.assertEqual(self._position(sr), ('g0', -1))
 
-    def test_owner_recorded_once(self):
+    def test_validate_changes_nothing(self):
         sr = _vid_sr([{'init': [('w', [('mydim', 'out')])],
                        'run': [('p', [('myarr', 'out')])]}], _VID_VARS)
-        validate_init_dimensions(sr)
-        validate_init_dimensions(sr)
+        self.assertEqual(validate_init_dimensions(sr), {'myarr': ('g0', 0)})
+        self.assertFalse(sr.suite_vars['myarr'].lazy_alloc)
+        self.assertEqual(sr.groups[0].lazy_allocs, [])
+
+    def test_plan_marks_lazy_var_once(self):
+        sr = _vid_sr([{'init': [('x', []), ('w', [('mydim', 'out')])],
+                       'run': [('p', [('myarr', 'out')])]}], _VID_VARS)
+        plan_lazy_allocations(sr, {})
+        plan_lazy_allocations(sr, {})
+        myarr = sr.suite_vars['myarr']
+        self.assertTrue(myarr.lazy_alloc)
+        self.assertEqual((myarr.lazy_alloc_group, myarr.lazy_alloc_after),
+                         ('g0', 1))
         self.assertEqual(len(sr.groups[0].lazy_allocs), 1)
+        self.assertIs(sr.groups[0].lazy_allocs[0], myarr)
+        self.assertFalse(sr.suite_vars['mydim'].lazy_alloc)
+
+    def test_plan_runs_validation(self):
+        sr = _vid_sr([{'run': [('w', [('mydim', 'out')]),
+                               ('p', [('myarr', 'out')])]}], _VID_VARS)
+        with self.assertRaisesRegex(CCPPError, 'allocatable'):
+            plan_lazy_allocations(sr, {})
 
     def test_eager_var_has_no_owner(self):
         sr = _vid_sr([{'register': [('r', [('mydim', 'out')])],
@@ -5902,8 +5920,7 @@ class TestPlanLazyAllocations(unittest.TestCase):
             'eager': self._sv('eager', 'eager', ['nlev']),
         }
         host = {'nlev': self._host('nlev')}
-        sr = types.SimpleNamespace(suite_vars=svs)
-        plan_lazy_allocations(sr, host)
+        plan_lazy_allocations(SuiteResolution(suite_name='s', suite_vars=svs), host)
         self.assertEqual(svs['arr'].lazy_alloc_bounds,
                          ['nlev', 'ccpp_suite_data(inst)%nw',
                           '0:ccpp_suite_data(inst)%nw'])
@@ -5914,7 +5931,7 @@ class TestPlanLazyAllocations(unittest.TestCase):
     def test_constituent_count_bound(self):
         svs = {'arr': self._sv('arr', 'arr', ['number_of_ccpp_constituents'],
                                lazy=True)}
-        plan_lazy_allocations(types.SimpleNamespace(suite_vars=svs), {})
+        plan_lazy_allocations(SuiteResolution(suite_name='s', suite_vars=svs), {})
         self.assertEqual(svs['arr'].lazy_alloc_bounds,
                          ['ccpp_model_constituents_obj(inst)%num_layer_vars'])
         self.assertIn('ccpp_host_constituents', svs['arr'].lazy_alloc_uses)
@@ -5923,12 +5940,12 @@ class TestPlanLazyAllocations(unittest.TestCase):
         svs = {'arr': self._sv('arr', 'arr', ['ncol'], lazy=True)}
         host = {'ncol': self._host('ncol', module=None, control=True)}
         with self.assertRaisesRegex(CCPPError, 'control variable'):
-            plan_lazy_allocations(types.SimpleNamespace(suite_vars=svs), host)
+            plan_lazy_allocations(SuiteResolution(suite_name='s', suite_vars=svs), host)
 
     def test_unresolvable_dim_raises(self):
         svs = {'arr': self._sv('arr', 'arr', ['nowhere'], lazy=True)}
         with self.assertRaisesRegex(CCPPError, "'nowhere'"):
-            plan_lazy_allocations(types.SimpleNamespace(suite_vars=svs), {})
+            plan_lazy_allocations(SuiteResolution(suite_name='s', suite_vars=svs), {})
 
 
 class TestLazyAllocEmission(unittest.TestCase):
@@ -5971,10 +5988,6 @@ class TestLazyAllocEmission(unittest.TestCase):
                       'ubound(ccpp_suite_data(inst)%x, 1) /= n) then', lines)
         self.assertIn('    allocate(ccpp_suite_data(inst)%x(0:n))', lines)
 
-    def test_missing_bounds_is_internal_error(self):
-        with self.assertRaisesRegex(CCPPError, 'plan_lazy_allocations'):
-            _allocate_lines(self._sv('x', []), '  ')
-
     def test_emit_lazy_allocs_marks_done(self):
         done, lines = set(), []
         _emit_lazy_allocs([self._sv('x', ['n'])], '  ', lines, done)
@@ -6006,11 +6019,6 @@ class TestLazyAllocEmission(unittest.TestCase):
         second = _lazy_check_lines(self._call('b', [x]), '  ', done, 'f', 'm')
         self.assertTrue(first)
         self.assertEqual(second, [])
-
-    def test_check_lines_need_error_vars(self):
-        self.assertEqual(_lazy_check_lines(
-            self._call('a', [self._sv('x', ['n'])]), '  ', set(), None, None),
-            [])
 
     def test_fresh_check_inside_subcycle(self):
         # A loop may run zero times, so a check inside it does not cover

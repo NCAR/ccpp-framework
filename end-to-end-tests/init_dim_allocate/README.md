@@ -5,7 +5,7 @@ dimension a scheme sets in the `init` phase.
 
 `suite_data_init_fields` runs at the start of `<suite>_init`, before any
 `init` scheme, so it cannot size these arrays.  Instead
-`validate_init_dimensions` marks them `lazy_alloc` and the group caps emit
+`plan_lazy_allocations` marks them `lazy_alloc` and the group caps emit
 
     if (allocated(ccpp_suite_data(...)%x)) then
       if (ubound(ccpp_suite_data(...)%x, 1) /= n ...) then

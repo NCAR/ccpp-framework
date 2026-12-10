@@ -314,9 +314,9 @@ def _collect_group_uses(
     for mod, syms in resolved_group.dim_uses.items():
         uses.setdefault(mod, set()).update(syms)
 
-    # Lazy vars allocated at the end of this group's init, whether or not
+    # Lazy vars this group's init allocates, whether or not
     # this group passes them to a scheme.
-    for suite_var in getattr(resolved_group, 'lazy_allocs', []):
+    for suite_var in resolved_group.lazy_allocs:
         _add(suite_var.module_name, 'ccpp_suite_data')
         for mod, syms in suite_var.lazy_alloc_uses.items():
             for sym in syms:
@@ -809,16 +809,7 @@ def _allocate_lines(suite_var: SuiteVar, indent: str) -> List[str]:
     Reallocates if already allocated with other bounds: a physics re-init
     (``physics_final`` then ``physics_init``) may set a new size, and the
     var lives until ``ccpp_final``.
-
-    Raises CCPPError if :func:`plan_lazy_allocations` was not run.
     """
-    if not suite_var.lazy_alloc_bounds:
-        raise CCPPError(
-            "Internal error: suite-owned variable '{}' is allocated "
-            "lazily but has no allocation bounds; call "
-            "plan_lazy_allocations before writing the group "
-            "caps".format(suite_var.standard_name)
-        )
     path = suite_var.access_path
     bounds = suite_var.lazy_alloc_bounds
     compares = []
@@ -880,8 +871,8 @@ def _lazy_check_lines(
     resolved_call: ResolvedCall,
     indent: str,
     lazy_done: Optional[Set[str]],
-    errflg_local: Optional[str],
-    errmsg_local: Optional[str],
+    errflg_local: str,
+    errmsg_local: str,
 ) -> List[str]:
     """Return an error check for each lazy suite var in *resolved_call*
     not yet in *lazy_done* (which it updates).
@@ -889,14 +880,11 @@ def _lazy_check_lines(
     Only the sizing group's ``init`` allocates; every other use, in any
     phase or group, checks.  It reads only the allocation status, so it is
     safe in a threaded ``run``.  It fires when the sizing group's ``init``
-    has not run (e.g. per-group init out of SDF order).  Omitted when the
-    host has no ``ccpp_error_code``/``ccpp_error_message``.
+    has not run (e.g. per-group init out of SDF order).
     """
     if lazy_done is None:
         lazy_done = set()
     new_vars = _new_lazy_vars(resolved_call, lazy_done)
-    if not errflg_local or not errmsg_local:
-        return []
     lines: List[str] = []
     for suite_var in new_vars:
         where = ("the init of group '{}'".format(suite_var.lazy_alloc_group)
@@ -1557,7 +1545,7 @@ def _generate_group_cap(
         sub_lines = _generate_phase_subroutine(
             suite_name, group_name, phase, phase_items, ctrl_sig_entries,
             host_dict, logger=logger,
-            lazy_allocs=getattr(resolved_group, 'lazy_allocs', ()),
+            lazy_allocs=resolved_group.lazy_allocs,
         )
         lines.extend(sub_lines)
         lines.append('')

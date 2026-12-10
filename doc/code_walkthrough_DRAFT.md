@@ -351,7 +351,7 @@ Same pipeline; this case exercises the features `instances/` doesn’t. Read it 
   canonicalisation (`_canonical_dim`, `:761`).
 - **Register-phase dimensions** set by a scheme and then used to size module-level
   interstitials — the resolver must order phases so the dimension is known before allocation
-  (`validate_init_dimensions`, called from `capgen()`).  A dimension set in the `init` phase
+  (`validate_init_dimensions`, run by `plan_lazy_allocations` from `capgen()`).  A dimension set in the `init` phase
   instead makes the group that sizes the interstitial allocate it in its `init`, right
   after the last write of the dimension (reallocating if the size changed; all its
   init-written dimensions must come from that one group); every other

@@ -73,7 +73,7 @@ def _collect_dim_uses(
     suite_var_std_names = set(suite_vars.keys())
     for suite_var in sorted(suite_vars.values(), key=lambda v: v.standard_name):
         # Lazy vars: the group cap allocates them and USEs their dims.
-        if getattr(suite_var, 'lazy_alloc', False):
+        if suite_var.lazy_alloc:
             continue
         for dim_std in suite_var.dimensions:
             if dim_std in seen:
@@ -369,7 +369,7 @@ def _generate_suite_data(
             # Lazy vars (sized in init) are skipped too; the group cap
             # allocates them.
             if (suite_var.dimensions and not suite_var.allocatable
-                    and not getattr(suite_var, 'lazy_alloc', False)):
+                    and not suite_var.lazy_alloc):
                 dim_exprs = [
                     _dim_local_expr(d, suite_vars, host_dict)
                     for d in suite_var.dimensions

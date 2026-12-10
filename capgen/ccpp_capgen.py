@@ -91,8 +91,7 @@ from metadata.variable_resolver import (
 from generator.kinds_writer import write_ccpp_kinds
 from generator.suite_xml import parse_suite_xml_files
 from generator.suite_resolver import (
-    resolve_suite, iter_phase_calls, validate_init_dimensions,
-    plan_lazy_allocations,
+    resolve_suite, iter_phase_calls, plan_lazy_allocations,
 )
 from generator.group_cap import write_group_cap
 from generator.suite_data import write_suite_data, write_suite_meta
@@ -1007,7 +1006,6 @@ def capgen(
         suite_res = resolve_suite(suite, scheme_store, host_dict)
         # Before writing any cap: reject suite vars capgen cannot size, and
         # plan lazy allocation for those sized in the init phase.
-        validate_init_dimensions(suite_res)
         plan_lazy_allocations(suite_res, host_dict)
         suite_names.append(suite.name)
         suite_resolutions.append(suite_res)
