@@ -23,7 +23,8 @@ corresponding Fortran subroutine:
 Before any of that, every Fortran file is checked against the 132-column
 free-form limit. Non-comment text past the limit can make the compiler and
 this parser read different code. Over-long scheme source is an error;
-over-long host source is a warning. Comment-only overruns are warnings.
+over-long host source is a warning. Comment-only overruns are logged at
+debug level.
 
 Asymmetric treatment of ``optional``:
 
@@ -204,7 +205,7 @@ def _check_line_lengths(
                 columns - FREE_FORM_MAX_COLUMNS, FREE_FORM_MAX_COLUMNS,
             )
             if violation.comment_only:
-                log.warning(
+                log.debug(
                     "%s.  Only comment text exceeds the limit; wrap the comment",
                     where,
                 )

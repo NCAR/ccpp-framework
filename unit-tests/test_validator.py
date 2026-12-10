@@ -2247,17 +2247,18 @@ class TestLineLengthLimit(unittest.TestCase):
         self.assertIn('132', joined)
         self.assertIn('s788.F90:{}'.format(self.LONG_LINE_NO), joined)
 
-    def test_scheme_comment_overrun_warns_and_keeps_going(self):
+    def test_scheme_comment_overrun_logs_debug_and_keeps_going(self):
         source = self.CLEAN_F90.replace(
             "    integer, intent(out) :: errflg\n",
             "    integer, intent(out) :: errflg  !" + " comment" * 20 + "\n",
         )
         path = self._write('clean_comment.F90', source)
-        with self.assertLogs(val_mod._LOGGER, level='WARNING') as caught:
+        with self.assertLogs(val_mod._LOGGER, level='DEBUG') as caught:
             errors = validate([self.clean_meta], [path])
         self.assertEqual(errors, [])
         messages = [message for message in caught.output
-                    if 'Only comment text exceeds the limit' in message]
+                    if message.startswith('DEBUG:')
+                    and 'Only comment text exceeds the limit' in message]
         self.assertEqual(len(messages), 1, caught.output)
 
     def test_nothing_is_parsed_when_the_limit_is_exceeded(self):
