@@ -48,8 +48,6 @@ from generator.trace import (
 )
 
 _INDENT = '  '
-# Stay inside Fortran's 132-column limit.
-_MAX_LINE = 120
 _CONT   = ' &'
 
 _CTRL_STDNAMES_ORDER = (
@@ -805,20 +803,6 @@ def _split_bound(bound: str) -> Tuple[str, str]:
     return '1', bound
 
 
-def _continued(head: str, items: List[str], sep: str, tail: str,
-               indent: str) -> List[str]:
-    """``head + sep.join(items) + tail`` on one line, or one item per
-    continuation line if that is too long."""
-    line = head + sep.join(items) + tail
-    if len(line) <= _MAX_LINE:
-        return [line]
-    lines = [head + ' &']
-    for i, item in enumerate(items):
-        end = sep.rstrip() + ' &' if i < len(items) - 1 else tail
-        lines.append('{}    {}{}'.format(indent, item, end))
-    return lines
-
-
 def _allocate_lines(suite_var: SuiteVar, indent: str) -> List[str]:
     """Return lines that (re)allocate a lazy var to its current bounds.
 
@@ -844,27 +828,17 @@ def _allocate_lines(suite_var: SuiteVar, indent: str) -> List[str]:
             compares.append(('lbound({}, {})'.format(path, dim), lower))
         compares.append(('ubound({}, {})'.format(path, dim), upper))
     i2 = indent + '  '
-    check = '{}if ({}) then'.format(
-        i2, ' .or. '.join('{} /= {}'.format(l, r) for l, r in compares))
-    if len(check) > _MAX_LINE:
-        # One side of each comparison per continuation line.
-        check_lines = ['{}if ( &'.format(i2)]
-        for i, (lhs, rhs) in enumerate(compares):
-            end = ' .or. &' if i < len(compares) - 1 else ') then'
-            check_lines += ['{}    {} /= &'.format(i2, lhs),
-                            '{}    {}{}'.format(i2, rhs, end)]
-    else:
-        check_lines = [check]
-    return (
-        ['{}if (allocated({})) then'.format(indent, path)]
-        + check_lines
-        + ['{}  deallocate({})'.format(i2, path),
-           '{}end if'.format(i2),
-           '{}end if'.format(indent),
-           '{}if (.not. allocated({})) then'.format(indent, path)]
-        + _continued('{}allocate({}('.format(i2, path), bounds, ', ', '))', i2)
-        + ['{}end if'.format(indent)]
-    )
+    return [
+        '{}if (allocated({})) then'.format(indent, path),
+        '{}if ({}) then'.format(
+            i2, ' .or. '.join('{} /= {}'.format(l, r) for l, r in compares)),
+        '{}  deallocate({})'.format(i2, path),
+        '{}end if'.format(i2),
+        '{}end if'.format(indent),
+        '{}if (.not. allocated({})) then'.format(indent, path),
+        '{}allocate({}({}))'.format(i2, path, ', '.join(bounds)),
+        '{}end if'.format(indent),
+    ]
 
 
 def _new_lazy_vars(
@@ -932,30 +906,12 @@ def _lazy_check_lines(
                    resolved_call.scheme_name, suite_var.standard_name, where))
         lines += ['{}if (.not. allocated({})) then'.format(
             indent, suite_var.access_path)]
-        lines += _string_assign_lines(errmsg_local, msg, indent + '  ')
         lines += [
+            '{}  {} = "{}"'.format(indent, errmsg_local, msg),
             '{}  {} = 1'.format(indent, errflg_local),
             '{}  return'.format(indent),
             '{}end if'.format(indent),
         ]
-    return lines
-
-
-def _string_assign_lines(target: str, text: str, indent: str,
-                         chunk: int = 80) -> List[str]:
-    """``target = "text"``, split into ``// &`` pieces to fit the line limit.
-
-    >>> _string_assign_lines('m', 'ab', '  ')
-    ['  m = "ab"']
-    >>> _string_assign_lines('m', 'abcd', '  ', chunk=2)
-    ['  m = "ab" // &', '      "cd"']
-    """
-    pieces = [text[i:i + chunk] for i in range(0, len(text), chunk)] or ['']
-    lines = []
-    for i, piece in enumerate(pieces):
-        head = '{}{} = '.format(indent, target) if i == 0 else indent + '    '
-        tail = ' // &' if i < len(pieces) - 1 else ''
-        lines.append('{}"{}"{}'.format(head, piece, tail))
     return lines
 
 

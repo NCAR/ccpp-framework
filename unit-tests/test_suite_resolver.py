@@ -59,7 +59,6 @@ from generator.group_cap import (
     _emit_phase_items,
     _allocate_lines,
     _emit_lazy_allocs,
-    _string_assign_lines,
     _lazy_check_lines,
     write_group_cap,
 )
@@ -5932,19 +5931,6 @@ class TestPlanLazyAllocations(unittest.TestCase):
             plan_lazy_allocations(types.SimpleNamespace(suite_vars=svs), {})
 
 
-def _join_continued(lines):
-    """Join Fortran ``&`` continuation lines (for layout-independent checks)."""
-    out = []
-    for line in lines:
-        if out and out[-1].endswith('&'):
-            prev = out.pop()[:-1].rstrip()
-            sep = '' if prev.endswith('(') else ' '
-            out.append(prev + sep + line.strip())
-        else:
-            out.append(line)
-    return out
-
-
 class TestLazyAllocEmission(unittest.TestCase):
     """Allocation and checks emitted for lazy suite vars."""
 
@@ -5967,7 +5953,7 @@ class TestLazyAllocEmission(unittest.TestCase):
         x = 'ccpp_suite_data(inst)%x'
         lines = _allocate_lines(
             self._sv('x', ['nlev', 'ccpp_suite_data(inst)%nw']), '  ')
-        self.assertEqual(_join_continued(lines), [
+        self.assertEqual(lines, [
             '  if (allocated({})) then'.format(x),
             '    if (ubound({x}, 1) /= nlev .or. ubound({x}, 2) /= '
             'ccpp_suite_data(inst)%nw) then'.format(x=x),
@@ -5985,13 +5971,6 @@ class TestLazyAllocEmission(unittest.TestCase):
                       'ubound(ccpp_suite_data(inst)%x, 1) /= n) then', lines)
         self.assertIn('    allocate(ccpp_suite_data(inst)%x(0:n))', lines)
 
-    def test_long_lines_are_continued(self):
-        long_bound = 'ccpp_suite_data(inst)%' + 'n' * 60
-        lines = _allocate_lines(self._sv('x', [long_bound, long_bound]), '    ')
-        self.assertTrue(all(len(l) <= 132 for l in lines), lines)
-        self.assertIn('      if ( &', lines)
-        self.assertIn('      allocate(ccpp_suite_data(inst)%x( &', lines)
-
     def test_missing_bounds_is_internal_error(self):
         with self.assertRaisesRegex(CCPPError, 'plan_lazy_allocations'):
             _allocate_lines(self._sv('x', []), '  ')
@@ -6008,9 +5987,9 @@ class TestLazyAllocEmission(unittest.TestCase):
     # ---- checks: every use outside the allocation site ----
 
     def test_check_lines_read_only(self):
-        lines = _join_continued(_lazy_check_lines(
+        lines = _lazy_check_lines(
             self._call('user', [self._sv('x', ['n'])]), '  ', set(),
-            'errflg', 'errmsg'))
+            'errflg', 'errmsg')
         self.assertEqual(lines[0],
                          '  if (.not. allocated(ccpp_suite_data(inst)%x)) then')
         msg = ''.join(re.findall(r'"([^"]*)"', '\n'.join(lines)))
@@ -6019,15 +5998,6 @@ class TestLazyAllocEmission(unittest.TestCase):
         self.assertEqual([l.strip() for l in lines[-3:]],
                          ['errflg = 1', 'return', 'end if'])
         self.assertFalse(any('allocate(' in l for l in lines))
-
-    def test_check_message_fits_line_limit(self):
-        # Fortran local names are at most 63 characters; standard names
-        # and group names can be longer.
-        sv = self._sv('x' * 63, ['n'], group='g' * 60)
-        sv.standard_name = 'y' * 90
-        lines = _lazy_check_lines(self._call('s' * 60, [sv]), '      ', set(),
-                                  'errflg', 'errmsg')
-        self.assertTrue(all(len(l) <= 132 for l in lines), lines)
 
     def test_check_lines_once_per_level(self):
         x = self._sv('x', ['n'])
@@ -6041,10 +6011,6 @@ class TestLazyAllocEmission(unittest.TestCase):
         self.assertEqual(_lazy_check_lines(
             self._call('a', [self._sv('x', ['n'])]), '  ', set(), None, None),
             [])
-
-    def test_string_assign_lines(self):
-        self.assertEqual(_string_assign_lines('m', 'abcde', '  ', chunk=2),
-                         ['  m = "ab" // &', '      "cd" // &', '      "e"'])
 
     def test_fresh_check_inside_subcycle(self):
         # A loop may run zero times, so a check inside it does not cover
@@ -6165,7 +6131,7 @@ class TestLazyAllocGroupCap(unittest.TestCase):
         init_call.args[0].suite_var = self.lazy
         self.lazy.lazy_alloc_group = 'other_group'
         lines = _generate_group_cap('test_simple', 'physics', self.group, self.hd)
-        init = '\n'.join(_join_continued(self._subroutine(lines, 'init').split('\n')))
+        init = self._subroutine(lines, 'init')
         self.assertIn('if (.not. allocated(ccpp_suite_data(1)%lz)) then', init)
         self.assertIn("the init of group 'other_group'", init)
         self.assertNotIn('allocate(ccpp_suite_data(1)%lz', init)
