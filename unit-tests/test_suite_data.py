@@ -3,6 +3,7 @@
 import doctest
 import os
 import tempfile
+import types
 import unittest
 
 from metadata.parse_tools import CCPPError
@@ -247,6 +248,30 @@ class TestConstituentCountDim(unittest.TestCase):
             'allocate(ccpp_suite_data(i)%work('
             'ccpp_model_constituents_obj(i)%num_layer_vars))',
             text)
+
+
+class TestLazyAllocSkipped(unittest.TestCase):
+    """``init_fields`` skips a lazy var; ``final_fields`` still frees it."""
+
+    def test_init_fields_skips_lazy_var(self):
+        lazy = _make_sv('lazy_field', 'lazy', dims=['host_n'])
+        lazy.lazy_alloc = True
+        eager = _make_sv('eager_field', 'eager', dims=['other_n'])
+        host = {
+            'host_n': types.SimpleNamespace(
+                local_name='host_n', module_name='hmod', is_control=False),
+            'other_n': types.SimpleNamespace(
+                local_name='other_n', module_name='omod', is_control=False),
+        }
+        text = '\n'.join(_generate_suite_data(
+            's', {'lazy_field': lazy, 'eager_field': eager}, host_dict=host))
+        init_body = text.split('subroutine suite_data_init_fields')[1]
+        self.assertNotIn('%lazy(', init_body)
+        self.assertNotIn('use hmod', init_body)
+        self.assertIn('allocate(ccpp_suite_data(i)%eager(other_n))', init_body)
+        self.assertIn(
+            'if (allocated(ccpp_suite_data(i)%lazy)) '
+            'deallocate(ccpp_suite_data(i)%lazy)', text)
 
 
 class TestWriteSuiteData(unittest.TestCase):

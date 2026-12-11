@@ -36,12 +36,17 @@ from generator.suite_resolver import (
     resolve_suite,
     iter_phase_calls,
     validate_init_dimensions,
+    plan_lazy_allocations,
     SuiteVar,
     ResolvedArg,
     ResolvedCall,
     ResolvedGroup,
     ResolvedSubcycle,
     SuiteResolution,
+)
+from generator.suite_cap import (
+    _allocate_lines as _suite_cap_allocate_lines,
+    _physics_dispatch_lines,
 )
 from generator.group_cap import (
     _active_required_guard_lines,
@@ -5606,69 +5611,303 @@ class TestDimDDTComponentResolution(unittest.TestCase):
 ########################################################################
 
 ########################################################################
-# validate_init_dimensions: a non-allocatable suite var dimensioned by a
-# scheme-updated-after-register quantity must be allocatable.
+# validate_init_dimensions: host/register dim -> eager; init -> lazy;
+# after init -> error.
 ########################################################################
 
+def _vid_arg(std, intent='in'):
+    return types.SimpleNamespace(standard_name=std, intent=intent)
+
+
+def _vid_call(scheme, phase, args):
+    """args: [(std, intent), ...]"""
+    return ResolvedCall(scheme_name=scheme, phase=phase,
+                        args=[_vid_arg(s, i) for s, i in args])
+
+
+def _vid_sr(groups, suite_vars, suite_init_call=None, suite_final_call=None):
+    """groups: [{phase: [(scheme, [(std, intent)])]}] in SDF order;
+    suite_vars: [(std, allocatable, dims)]."""
+    grps = []
+    for gi, phases in enumerate(groups):
+        pc = {phase: [_vid_call(sch, phase, args) for sch, args in calls]
+              for phase, calls in phases.items()}
+        grps.append(ResolvedGroup(group_name='g{}'.format(gi), phase_calls=pc))
+    svs = {s: SuiteVar(standard_name=s, local_name=s, type_='real', kind='',
+                       units='1', dimensions=d, source_scheme='s',
+                       source_phase='init', allocatable=a)
+           for s, a, d in suite_vars}
+    return SuiteResolution(suite_name='s', groups=grps, suite_vars=svs,
+                           suite_init_call=suite_init_call,
+                           suite_final_call=suite_final_call)
+
+
+_VID_VARS = [('mydim', False, []), ('myarr', False, ['mydim'])]
+
+
 class TestValidateInitDimensions(unittest.TestCase):
-    """Reject a non-allocatable suite var whose dimension is written by a
-    scheme in a phase after register (capgen can't size it at init).
-    Regression for the rrtmgp pint_day OOM."""
+    """rrtmgp pint_day OOM regression, plus lazy allocation."""
 
-    @staticmethod
-    def _arg(std, intent):
-        return types.SimpleNamespace(standard_name=std, intent=intent)
+    def _lazy(self, sr):
+        return 'myarr' in validate_init_dimensions(sr)
 
-    @classmethod
-    def _sr(cls, phase_writes, suite_vars):
-        # phase_writes: {phase: [(std, intent), ...]}; suite_vars: [(std, alloc, dims)]
-        calls = []
-        pc = {}
-        for phase, writes in phase_writes.items():
-            pc[phase] = [ResolvedCall(scheme_name='s', phase=phase,
-                                      args=[cls._arg(s, i) for s, i in writes])]
-        grp = types.SimpleNamespace(phase_calls=pc)
-        svs = {s: types.SimpleNamespace(standard_name=s, allocatable=a, dimensions=d)
-               for s, a, d in suite_vars}
-        return types.SimpleNamespace(groups=[grp], suite_vars=svs)
+    # ---- written after init: error ----
 
     def test_late_written_dim_nonalloc_raises(self):
-        sr = self._sr(
-            {'timestep_init': [('mydim', 'out')], 'run': [('myarr', 'out')]},
-            [('mydim', False, []), ('myarr', False, ['mydim'])],
-        )
-        with self.assertRaisesRegex(CCPPError, "myarr.*mydim|allocatable"):
+        for phase in ('timestep_init', 'run', 'timestep_final', 'final'):
+            with self.subTest(phase=phase):
+                phases = {'run': [('p', [('myarr', 'out')])]}
+                phases.setdefault(phase, []).append(('w', [('mydim', 'out')]))
+                sr = _vid_sr([phases], _VID_VARS)
+                with self.assertRaisesRegex(CCPPError, "'myarr'.*'mydim'.*'w'.*'{}'".format(phase)):
+                    validate_init_dimensions(sr)
+
+    def test_init_and_late_write_raises(self):
+        # Set in init, changed in run.
+        sr = _vid_sr([{'init': [('a', [('mydim', 'out')])],
+                       'run': [('b', [('mydim', 'inout'), ('myarr', 'out')])]}],
+                     _VID_VARS)
+        with self.assertRaisesRegex(CCPPError, 'allocatable'):
             validate_init_dimensions(sr)
 
-    def test_register_written_dim_ok(self):
-        sr = self._sr(
-            {'register': [('mydim', 'out')], 'run': [('myarr', 'out')]},
-            [('mydim', False, []), ('myarr', False, ['mydim'])],
-        )
-        validate_init_dimensions(sr)  # no raise
-
-    def test_allocatable_var_skipped(self):
-        sr = self._sr(
-            {'timestep_init': [('mydim', 'out')], 'run': [('myarr', 'out')]},
-            [('mydim', False, []), ('myarr', True, ['mydim'])],
-        )
-        validate_init_dimensions(sr)  # allocatable -> not capgen's to size
-
-    def test_host_static_dim_ok(self):
-        # 'hostdim' is never written by a scheme -> assumed available at init.
-        sr = self._sr(
-            {'run': [('myarr', 'out')]},
-            [('myarr', False, ['hostdim'])],
-        )
-        validate_init_dimensions(sr)  # no raise
+    def test_suite_final_hook_write_raises(self):
+        sr = _vid_sr([{'run': [('p', [('myarr', 'out')])]}], _VID_VARS,
+                     suite_final_call=_vid_call('fin', 'final', [('mydim', 'out')]))
+        with self.assertRaisesRegex(CCPPError, "'fin'"):
+            validate_init_dimensions(sr)
 
     def test_range_dimension_token_checked(self):
-        sr = self._sr(
-            {'timestep_init': [('mydim', 'inout')], 'run': [('myarr', 'out')]},
-            [('mydim', False, []), ('myarr', False, ['ccpp_constant_one:mydim'])],
-        )
+        sr = _vid_sr([{'timestep_init': [('w', [('mydim', 'inout')])],
+                       'run': [('p', [('myarr', 'out')])]}],
+                     [('mydim', False, []),
+                      ('myarr', False, ['ccpp_constant_one:mydim'])])
         with self.assertRaises(CCPPError):
             validate_init_dimensions(sr)
+
+    # ---- eager ----
+
+    def test_register_written_dim_eager(self):
+        sr = _vid_sr([{'register': [('r', [('mydim', 'out')])],
+                       'init': [('p', [('myarr', 'out')])]}], _VID_VARS)
+        self.assertFalse(self._lazy(sr))
+
+    def test_host_static_dim_eager(self):
+        # 'hostdim' is never written by a scheme -> assumed available at init.
+        sr = _vid_sr([{'init': [('p', [('myarr', 'out')])]}],
+                     [('myarr', False, ['hostdim'])])
+        self.assertFalse(self._lazy(sr))
+
+    def test_allocatable_var_skipped(self):
+        sr = _vid_sr([{'timestep_init': [('w', [('mydim', 'out')])],
+                       'run': [('p', [('myarr', 'out')])]}],
+                     [('mydim', False, []), ('myarr', True, ['mydim'])])
+        self.assertFalse(self._lazy(sr))
+
+    # ---- lazy: dimension written in init, used from timestep_init on ----
+
+    def test_init_dim_used_after_init_is_lazy(self):
+        for phase in ('timestep_init', 'run', 'timestep_final', 'final'):
+            with self.subTest(phase=phase):
+                sr = _vid_sr([{'init': [('w', [('mydim', 'out')])],
+                               phase: [('p', [('myarr', 'inout')])]}],
+                             _VID_VARS)
+                self.assertEqual(validate_init_dimensions(sr), {'myarr'})
+
+    def test_host_dim_rewritten_in_init_is_lazy(self):
+        sr = _vid_sr([{'init': [('w', [('hostdim', 'inout')])],
+                       'run': [('p', [('myarr', 'out')])]}],
+                     [('myarr', False, ['ccpp_constant_one:hostdim'])])
+        self.assertTrue(self._lazy(sr))
+
+    def test_suite_init_hook_dim_is_lazy(self):
+        sr = _vid_sr([{'run': [('p', [('myarr', 'out')])]}], _VID_VARS,
+                     suite_init_call=_vid_call('hook', 'init', [('mydim', 'out')]))
+        self.assertTrue(self._lazy(sr))
+
+    def test_dims_from_several_groups_are_lazy(self):
+        # Every group's init has run by timestep_init, in any order.
+        sr = _vid_sr([{'init': [('w1', [('hostdim', 'inout'), ('mydim', 'out')])]},
+                      {'init': [('w2', [('mydim', 'inout')])]},
+                      {'run': [('p', [('myarr', 'out')])]}],
+                     [('mydim', False, []),
+                      ('myarr', False, ['hostdim', 'mydim'])])
+        self.assertTrue(self._lazy(sr))
+
+    # ---- lazy, but used before timestep_init: error ----
+
+    def test_use_in_init_raises(self):
+        for groups in (
+                [{'init': [('w', [('mydim', 'out')]),
+                           ('p', [('myarr', 'out')])]}],       # same group
+                [{'init': [('w', [('mydim', 'out')])]},
+                 {'init': [('p', [('myarr', 'in')])]}]):       # later group
+            with self.subTest(groups=groups):
+                with self.assertRaisesRegex(
+                        CCPPError, "(?s)'myarr'.*'mydim'.*timestep_init.*"
+                                   "'p' uses it in the init phase.*allocatable"):
+                    validate_init_dimensions(_vid_sr(groups, _VID_VARS))
+
+    def test_use_in_register_raises(self):
+        sr = _vid_sr([{'register': [('r', [('myarr', 'out')])],
+                       'init': [('w', [('mydim', 'out')])]}], _VID_VARS)
+        with self.assertRaisesRegex(CCPPError, "'r' uses it in the register phase"):
+            validate_init_dimensions(sr)
+
+    def test_use_in_suite_hook_raises(self):
+        for kw, phase in (('suite_init_call', 'init'),
+                          ('suite_final_call', 'final')):
+            with self.subTest(hook=kw):
+                hook = _vid_call('hook', phase, [('myarr', 'in')])
+                sr = _vid_sr([{'init': [('w', [('mydim', 'out')])],
+                               'run': [('p', [('myarr', 'out')])]}],
+                             _VID_VARS, **{kw: hook})
+                with self.assertRaisesRegex(CCPPError, "'hook' uses it in the suite-level"):
+                    validate_init_dimensions(sr)
+
+    # ---- validate vs plan ----
+
+    def test_validate_changes_nothing(self):
+        sr = _vid_sr([{'init': [('w', [('mydim', 'out')])],
+                       'run': [('p', [('myarr', 'out')])]}], _VID_VARS)
+        self.assertEqual(validate_init_dimensions(sr), {'myarr'})
+        self.assertFalse(sr.suite_vars['myarr'].lazy_alloc)
+
+    def test_plan_marks_lazy_var(self):
+        sr = _vid_sr([{'init': [('w', [('mydim', 'out')])],
+                       'run': [('p', [('myarr', 'out')])]}], _VID_VARS)
+        plan_lazy_allocations(sr, {})
+        self.assertTrue(sr.suite_vars['myarr'].lazy_alloc)
+        self.assertEqual(sr.suite_vars['myarr'].lazy_alloc_bounds,
+                         ['ccpp_suite_data(1)%mydim'])
+        self.assertFalse(sr.suite_vars['mydim'].lazy_alloc)   # scalar
+
+    def test_plan_runs_validation(self):
+        sr = _vid_sr([{'run': [('w', [('mydim', 'out')]),
+                               ('p', [('myarr', 'out')])]}], _VID_VARS)
+        with self.assertRaisesRegex(CCPPError, 'allocatable'):
+            plan_lazy_allocations(sr, {})
+
+
+class TestPlanLazyAllocations(unittest.TestCase):
+    """Bounds and USEs for a lazy suite var."""
+
+    @staticmethod
+    def _host(local, module='host_mod', control=False):
+        return types.SimpleNamespace(local_name=local, access_path=local,
+                                     local_subscript=[], module_name=module,
+                                     is_control=control)
+
+    @staticmethod
+    def _sv(std, local, dims, lazy=False):
+        return SuiteVar(standard_name=std, local_name=local, type_='real',
+                        kind='kind_phys', units='1', dimensions=dims,
+                        source_scheme='s', source_phase='init',
+                        suite_module_name='ccpp_s_data', inst_access='(inst)',
+                        lazy_alloc=lazy)
+
+    def test_bounds_and_uses(self):
+        svs = {
+            'nw': self._sv('nw', 'nw', []),
+            'arr': self._sv('arr', 'arr',
+                            ['nlev', 'ccpp_constant_one:nw', '0:nw'], lazy=True),
+            'eager': self._sv('eager', 'eager', ['nlev']),
+        }
+        host = {'nlev': self._host('nlev')}
+        plan_lazy_allocations(SuiteResolution(suite_name='s', suite_vars=svs), host)
+        self.assertEqual(svs['arr'].lazy_alloc_bounds,
+                         ['nlev', 'ccpp_suite_data(inst)%nw',
+                          '0:ccpp_suite_data(inst)%nw'])
+        self.assertEqual(svs['arr'].lazy_alloc_uses,
+                         {'host_mod': {'nlev'}, 'ccpp_s_data': {'ccpp_suite_data'}})
+        self.assertEqual(svs['eager'].lazy_alloc_bounds, [])
+
+    def test_constituent_count_bound(self):
+        svs = {'arr': self._sv('arr', 'arr', ['number_of_ccpp_constituents'],
+                               lazy=True)}
+        plan_lazy_allocations(SuiteResolution(suite_name='s', suite_vars=svs), {})
+        self.assertEqual(svs['arr'].lazy_alloc_bounds,
+                         ['ccpp_model_constituents_obj(inst)%num_layer_vars'])
+        self.assertIn('ccpp_host_constituents', svs['arr'].lazy_alloc_uses)
+
+    def test_control_dim_raises(self):
+        svs = {'arr': self._sv('arr', 'arr', ['ncol'], lazy=True)}
+        host = {'ncol': self._host('ncol', module=None, control=True)}
+        with self.assertRaisesRegex(CCPPError, 'control variable'):
+            plan_lazy_allocations(SuiteResolution(suite_name='s', suite_vars=svs), host)
+
+    def test_unresolvable_dim_raises(self):
+        svs = {'arr': self._sv('arr', 'arr', ['nowhere'], lazy=True)}
+        with self.assertRaisesRegex(CCPPError, "'nowhere'"):
+            plan_lazy_allocations(SuiteResolution(suite_name='s', suite_vars=svs), {})
+
+
+class TestLazyAllocSuiteCap(unittest.TestCase):
+    """Lazy vars are (re)allocated by the suite cap at the start of
+    timestep_init and physics final; group caps do nothing for them."""
+
+    def setUp(self):
+        hd = _load_full_host_dict()
+        self.suite_res = resolve_suite(
+            _parse_suite('suite_test_simple.xml'), _load_scheme_store(), hd)
+        self.hd = hd
+        self.lazy = SuiteVar(
+            standard_name='lazy_std', local_name='lz', type_='real',
+            kind='', units='1', dimensions=['lazy_dim'],
+            source_scheme='s', source_phase='init',
+            suite_module_name='ccpp_test_simple_data',
+            inst_access='(1)', lazy_alloc=True,
+            lazy_alloc_bounds=['nlazy'],
+            lazy_alloc_uses={'lazy_dim_mod': {'nlazy'}})
+
+    def _dispatch(self, phase):
+        return '\n'.join(_physics_dispatch_lines(
+            'test_simple', phase, self.suite_res, self.hd))
+
+    def test_allocate_lines(self):
+        x = 'ccpp_suite_data(inst)%x'
+        sv = SuiteVar(standard_name='x', local_name='x', type_='real', kind='',
+                      units='1', dimensions=['a', 'b'], source_scheme='s',
+                      source_phase='init', inst_access='(inst)',
+                      lazy_alloc_bounds=['nlev', '0:ccpp_suite_data(inst)%nw'])
+        self.assertEqual(_suite_cap_allocate_lines(sv, '  '), [
+            '  if (allocated({})) then'.format(x),
+            '    if (ubound({x}, 1) /= nlev .or. lbound({x}, 2) /= 0 .or. '
+            'ubound({x}, 2) /= ccpp_suite_data(inst)%nw) deallocate({x})'.format(x=x),
+            '  end if',
+            '  if (.not. allocated({x})) allocate({x}(nlev, '
+            '0:ccpp_suite_data(inst)%nw))'.format(x=x),
+        ])
+
+    def test_allocated_in_timestep_init_and_final(self):
+        self.suite_res.suite_vars['lazy_std'] = self.lazy
+        for phase in ('timestep_init', 'final'):
+            with self.subTest(phase=phase):
+                text = self._dispatch(phase)
+                alloc = text.index('allocate(ccpp_suite_data(1)%lz(nlazy))')
+                self.assertLess(text.index('invalid suite state'), alloc)
+                self.assertLess(alloc, text.index('call physics_{}('.format(phase)))
+                self.assertIn('use lazy_dim_mod, only: nlazy', text)
+                self.assertIn('use ccpp_test_simple_data, only: ccpp_suite_data', text)
+
+    def test_not_allocated_in_other_phases(self):
+        self.suite_res.suite_vars['lazy_std'] = self.lazy
+        for phase in ('init', 'run', 'timestep_final'):
+            with self.subTest(phase=phase):
+                text = self._dispatch(phase)
+                self.assertNotIn('%lz', text)
+                self.assertNotIn('nlazy', text)
+
+    def test_no_lazy_vars_no_block(self):
+        self.assertNotIn('(re)allocate', self._dispatch('timestep_init'))
+
+    def test_group_cap_ignores_lazy_vars(self):
+        group = self.suite_res.groups[0]
+        run_call = next(iter_phase_calls(group.phase_calls['run']))
+        run_call.args[0].suite_var = self.lazy
+        text = '\n'.join(_generate_group_cap('test_simple', 'physics', group, self.hd))
+        self.assertNotIn('allocate(ccpp_suite_data(1)%lz', text)
+        self.assertNotIn('allocated(ccpp_suite_data(1)%lz', text)
+        self.assertNotIn('nlazy', text)
 
 
 ########################################################################

@@ -1,0 +1,86 @@
+[ccpp-table-properties]
+  name = instance_ws_check
+  type = scheme
+  dependencies =
+
+[ccpp-arg-table]
+  name = instance_ws_check_timestep_init
+  type = scheme
+[instance]
+  standard_name = instance_number
+  long_name = instance number for testing multi-instance support
+  units = index
+  dimensions = ()
+  type = integer
+  intent = in
+[nw]
+  standard_name = instance_workspace_dimension
+  long_name = per-instance workspace size, set in the init phase
+  units = count
+  dimensions = ()
+  type = integer
+  intent = in
+[ws]
+  standard_name = instance_workspace
+  long_name = per-instance workspace sized in the init phase
+  units = 1
+  dimensions = (instance_workspace_dimension)
+  type = real
+  kind = kind_phys
+  intent = out
+[errmsg]
+  standard_name = ccpp_error_message
+  long_name = error message for error handling in CCPP
+  units = none
+  dimensions = ()
+  type = character
+  kind = len=*
+  intent = out
+[errflg]
+  standard_name = ccpp_error_code
+  long_name = error code for error handling in CCPP
+  units = 1
+  dimensions = ()
+  type = integer
+  intent = out
+
+[ccpp-arg-table]
+  name = instance_ws_check_run
+  type = scheme
+[instance]
+  standard_name = instance_number
+  long_name = instance number for testing multi-instance support
+  units = index
+  dimensions = ()
+  type = integer
+  intent = in
+[nw]
+  standard_name = instance_workspace_dimension
+  long_name = per-instance workspace size, set in the init phase
+  units = count
+  dimensions = ()
+  type = integer
+  intent = in
+[ws]
+  standard_name = instance_workspace
+  long_name = per-instance workspace sized in the init phase
+  units = 1
+  dimensions = (instance_workspace_dimension)
+  type = real
+  kind = kind_phys
+  intent = in
+[errmsg]
+  standard_name = ccpp_error_message
+  long_name = error message for error handling in CCPP
+  units = none
+  dimensions = ()
+  type = character
+  kind = len=*
+  intent = out
+[errflg]
+  standard_name = ccpp_error_code
+  long_name = error code for error handling in CCPP
+  units = 1
+  dimensions = ()
+  type = integer
+  intent = out

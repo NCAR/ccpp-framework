@@ -4,5 +4,6 @@
   <group name="physics">
     <scheme>cld_liq</scheme>
     <scheme>apply_constituent_tendencies</scheme>
+    <scheme>const_workspace</scheme>
   </group>
 </suite>

@@ -1,0 +1,152 @@
+[ccpp-table-properties]
+  name = const_workspace
+  type = scheme
+[ccpp-arg-table]
+  name = const_workspace_init
+  type = scheme
+[ instance ]
+  standard_name = instance_number
+  long_name = current model instance number
+  units = index
+  type = integer
+  dimensions = ()
+  intent = in
+[ ncon ]
+  standard_name = number_of_ccpp_constituents
+  long_name = number of CCPP constituents
+  units = count
+  type = integer
+  dimensions = ()
+  intent = in
+[ props ]
+  standard_name = ccpp_constituent_properties
+  long_name = ccpp constituent properties
+  units = none
+  type = ccpp_constituent_prop_ptr_t
+  dimensions = (number_of_ccpp_constituents)
+  intent = in
+[ nadv ]
+  standard_name = advected_constituent_workspace_dimension
+  long_name = workspace size set in init from the advected constituent count
+  units = count
+  type = integer
+  dimensions = ()
+  intent = out
+[ errcode ]
+  standard_name = ccpp_error_code
+  long_name = Error flag for error handling in CCPP
+  units = 1
+  type = integer
+  dimensions = ()
+  intent = out
+[ errmsg ]
+  standard_name = ccpp_error_message
+  long_name = Error message for error handling in CCPP
+  units = none
+  type = character | kind = len=512
+  dimensions = ()
+  intent = out
+[ccpp-arg-table]
+  name = const_workspace_run
+  type = scheme
+[ instance ]
+  standard_name = instance_number
+  long_name = current model instance number
+  units = index
+  type = integer
+  dimensions = ()
+  intent = in
+[ ncon ]
+  standard_name = number_of_ccpp_constituents
+  long_name = number of CCPP constituents
+  units = count
+  type = integer
+  dimensions = ()
+  intent = in
+[ nadv ]
+  standard_name = advected_constituent_workspace_dimension
+  long_name = workspace size set in init from the advected constituent count
+  units = count
+  type = integer
+  dimensions = ()
+  intent = in
+[ const ]
+  standard_name = ccpp_constituents
+  long_name = ccpp constituents
+  units = none
+  type = real | kind = kind_phys
+  dimensions = (horizontal_dimension, vertical_layer_dimension, number_of_ccpp_constituents)
+  intent = in
+[ ws ]
+  standard_name = advected_constituent_workspace
+  long_name = suite workspace sized by an init-set count and the constituent count
+  units = none
+  type = real | kind = kind_phys
+  dimensions = (advected_constituent_workspace_dimension, number_of_ccpp_constituents)
+  intent = out
+[ errcode ]
+  standard_name = ccpp_error_code
+  long_name = Error flag for error handling in CCPP
+  units = 1
+  type = integer
+  dimensions = ()
+  intent = out
+[ errmsg ]
+  standard_name = ccpp_error_message
+  long_name = Error message for error handling in CCPP
+  units = none
+  type = character | kind = len=512
+  dimensions = ()
+  intent = out
+[ccpp-arg-table]
+  name = const_workspace_timestep_final
+  type = scheme
+[ instance ]
+  standard_name = instance_number
+  long_name = current model instance number
+  units = index
+  type = integer
+  dimensions = ()
+  intent = in
+[ ncon ]
+  standard_name = number_of_ccpp_constituents
+  long_name = number of CCPP constituents
+  units = count
+  type = integer
+  dimensions = ()
+  intent = in
+[ nadv ]
+  standard_name = advected_constituent_workspace_dimension
+  long_name = workspace size set in init from the advected constituent count
+  units = count
+  type = integer
+  dimensions = ()
+  intent = in
+[ const ]
+  standard_name = ccpp_constituents
+  long_name = ccpp constituents
+  units = none
+  type = real | kind = kind_phys
+  dimensions = (horizontal_dimension, vertical_layer_dimension, number_of_ccpp_constituents)
+  intent = in
+[ ws ]
+  standard_name = advected_constituent_workspace
+  long_name = suite workspace sized by an init-set count and the constituent count
+  units = none
+  type = real | kind = kind_phys
+  dimensions = (advected_constituent_workspace_dimension, number_of_ccpp_constituents)
+  intent = in
+[ errcode ]
+  standard_name = ccpp_error_code
+  long_name = Error flag for error handling in CCPP
+  units = 1
+  type = integer
+  dimensions = ()
+  intent = out
+[ errmsg ]
+  standard_name = ccpp_error_message
+  long_name = Error message for error handling in CCPP
+  units = none
+  type = character | kind = len=512
+  dimensions = ()
+  intent = out

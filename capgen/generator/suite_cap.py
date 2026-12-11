@@ -23,7 +23,7 @@ these subroutines.
 
 import logging
 import os
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from metadata.parse_tools import CCPPError
 from metadata.variable_resolver import HostVarEntry, SchemeStore
@@ -32,7 +32,9 @@ from generator.suite_resolver import (
     ResolvedArg,
     ResolvedGroup,
     SuiteResolution,
+    SuiteVar,
     iter_phase_calls,
+    _PHYSICS_PHASES,
     _root_symbol,
     # auto-clone-constituents: legacy-shim payload type.
     AutoCloneEntry,
@@ -56,9 +58,6 @@ from generator.group_cap import (
 )
 
 _INDENT = '  '
-
-# Canonical set of physics phases, always dispatched by the suite cap.
-_PHYSICS_PHASES = ('init', 'timestep_init', 'run', 'timestep_final', 'final')
 
 _SUITE_CAP_OWN_SYMS = frozenset(
     ['suite_physics_{}'.format(_p) for _p in _PHYSICS_PHASES]
@@ -963,6 +962,64 @@ def _final_lines(
     return lines
 
 
+# Physics phases that (re)allocate the lazy suite vars (sized in init)
+# before dispatching to the groups.  A group reaches run/timestep_final
+# only through its timestep_init, so these two cover every use.  final is
+# needed because a group may go from init straight to final (no
+# timestep), and after a re-init with a new size the array would
+# otherwise be stale; in a normal run the final block is a no-op.
+_LAZY_ALLOC_PHASES = ('timestep_init', 'final')
+
+
+def _lazy_suite_vars(suite_res: SuiteResolution) -> List[SuiteVar]:
+    """Suite vars sized in init, in standard-name order."""
+    return sorted((v for v in suite_res.suite_vars.values() if v.lazy_alloc),
+                  key=lambda v: v.standard_name)
+
+
+def _split_bound(bound: str) -> Tuple[str, str]:
+    """Split ``'lo:hi'`` (or ``'hi'``) at the top-level colon.
+
+    >>> _split_bound('a(1:2):n')
+    ('a(1:2)', 'n')
+    >>> _split_bound('n')
+    ('1', 'n')
+    """
+    depth = 0
+    for i, char in enumerate(bound):
+        if char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+        elif char == ':' and depth == 0:
+            return bound[:i], bound[i + 1:]
+    return '1', bound
+
+
+def _allocate_lines(suite_var: SuiteVar, indent: str) -> List[str]:
+    """Return lines that (re)allocate a lazy var to its current bounds.
+
+    Reallocates only if the bounds changed (a physics re-init may set a
+    new size), so contents survive otherwise.
+    """
+    path = suite_var.access_path
+    bounds = suite_var.lazy_alloc_bounds
+    compares = []
+    for dim, bound in enumerate(bounds, start=1):
+        lower, upper = _split_bound(bound)
+        if lower != '1':
+            compares.append('lbound({}, {}) /= {}'.format(path, dim, lower))
+        compares.append('ubound({}, {}) /= {}'.format(path, dim, upper))
+    i2 = indent + _INDENT
+    return [
+        '{}if (allocated({})) then'.format(indent, path),
+        '{}if ({}) deallocate({})'.format(i2, ' .or. '.join(compares), path),
+        '{}end if'.format(indent),
+        '{}if (.not. allocated({})) allocate({}({}))'.format(
+            indent, path, path, ', '.join(bounds)),
+    ]
+
+
 def _physics_dispatch_lines(
     suite_name: str,
     phase: str,
@@ -982,6 +1039,7 @@ def _physics_dispatch_lines(
     i1 = _INDENT
     i2 = _INDENT * 2
     i3 = _INDENT * 3
+    lazy_vars = _lazy_suite_vars(suite_res) if phase in _LAZY_ALLOC_PHASES else []
 
     # Suite-level signature: all ctrl vars excluding suite_name.
     ctrl_entries = _ctrl_entries_for_signature(host_dict, exclude={'suite_name'})
@@ -1010,6 +1068,16 @@ def _physics_dispatch_lines(
             lines.append('{}    {}{}'.format(i1, lname, sep))
     else:
         lines.append('{}subroutine {}()'.format(i1, sub_name))
+
+    # USE for the lazy vars and their bounds.
+    lazy_uses: Dict[str, Set[str]] = {}
+    for suite_var in lazy_vars:
+        lazy_uses.setdefault(suite_var.module_name, set()).add('ccpp_suite_data')
+        for mod, syms in suite_var.lazy_alloc_uses.items():
+            lazy_uses.setdefault(mod, set()).update(syms)
+    for mod in sorted(lazy_uses):
+        lines.append('{}use {}, only: {}'.format(
+            i2, mod, ', '.join(sorted(lazy_uses[mod]))))
 
     # Dummy argument declarations.
     lines.append('')
@@ -1079,6 +1147,12 @@ def _physics_dispatch_lines(
             '{}end if'.format(i2),
             '',
         ]
+
+    if lazy_vars:
+        lines.append('{}! Sized in init: (re)allocate for every group.'.format(i2))
+        for suite_var in lazy_vars:
+            lines.extend(_allocate_lines(suite_var, i2))
+        lines.append('')
 
     def _emit_group_call(resolved_group, indent):
         # Group phase subroutines are always emitted (so the per-group state

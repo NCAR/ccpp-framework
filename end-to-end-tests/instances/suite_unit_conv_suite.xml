@@ -2,6 +2,9 @@
 
 <suite name="unit_conv_suite" version="2.0">
   <group name="unit_conv_group">
+    <!-- Per-instance dimension set in init: lazy allocation per instance -->
+    <scheme>instance_ws_size</scheme>
+    <scheme>instance_ws_check</scheme>
     <subcycle loop="1">
       <scheme>unit_conv_scheme_1</scheme>
       <scheme>unit_conv_scheme_2</scheme>

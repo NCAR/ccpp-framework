@@ -7,9 +7,13 @@
 # advection). Verification is mass conservation per instance and cross-instance
 # distinctness of final state.
 #
+# const_workspace adds a dimension set in init from the constituent
+# properties (different per instance), sizing a lazily allocated suite
+# array that also has a number_of_ccpp_constituents axis.
+#
 #------------------------------------------------------------------------------
 
-set(SCHEME_FILES "cld_liq" "apply_constituent_tendencies")
+set(SCHEME_FILES "cld_liq" "apply_constituent_tendencies" "const_workspace")
 set(HOST_FILES   "data" "main")
 set(SUITE_FILES  "cld_suite.xml")
 set(HOST         "test_host")

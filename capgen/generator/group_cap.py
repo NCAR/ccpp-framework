@@ -34,6 +34,7 @@ from generator.suite_resolver import (
     ResolvedCall,
     ResolvedGroup,
     ResolvedSubcycle,
+    _PHYSICS_PHASES,
     _render_value_expr,
     _root_symbol,
     iter_phase_calls,
@@ -47,12 +48,6 @@ from generator.trace import (
 
 _INDENT = '  '
 _CONT   = ' &'
-
-# Canonical phase order used for code-emission ordering in the group cap:
-# subroutine layout, public declarations, scheme-import ``only:`` lists.
-# Group caps do not contain a ``register`` phase (handled at suite-cap level);
-# the order matches the user-facing ordering convention.
-_GROUP_PHASE_ORDER = ('init', 'timestep_init', 'run', 'timestep_final', 'final')
 
 _CTRL_STDNAMES_ORDER = (
     'suite_name',
@@ -461,7 +456,7 @@ def _collect_scheme_uses(resolved_group: ResolvedGroup) -> List[Tuple[str, str, 
     seen_schemes: Dict[str, Set[str]] = {}
     scheme_modules: Dict[str, str] = {}
     order: List[str] = []
-    for phase in _GROUP_PHASE_ORDER:
+    for phase in _PHYSICS_PHASES:
         for resolved_call in iter_phase_calls(resolved_group.phase_calls.get(phase, [])):
             if resolved_call.scheme_name not in seen_schemes:
                 seen_schemes[resolved_call.scheme_name] = set()
@@ -475,7 +470,7 @@ def _collect_scheme_uses(resolved_group: ResolvedGroup) -> List[Tuple[str, str, 
             )
     result: List[Tuple[str, str, List[str]]] = []
     for sname in order:
-        phases_present = [p for p in _GROUP_PHASE_ORDER if p in seen_schemes[sname]]
+        phases_present = [p for p in _PHYSICS_PHASES if p in seen_schemes[sname]]
         syms = ['{}_{}'.format(sname, p) for p in phases_present]
         result.append((sname, scheme_modules[sname], syms))
     return result
@@ -1339,7 +1334,7 @@ def _generate_group_cap(
     # Always emit all phases so the suite cap can rely on the state machine
     # transitioning through every phase, even when a group has no scheme
     # routine for a particular phase.
-    for phase in _GROUP_PHASE_ORDER:
+    for phase in _PHYSICS_PHASES:
         sub_name = '{}_{}'.format(group_name, phase)
         lines.append('{}public :: {}'.format(_INDENT, sub_name))
 
@@ -1372,7 +1367,7 @@ def _generate_group_cap(
     ctrl_sig_entries = _ctrl_entries_for_signature(
         host_dict, exclude={'suite_name', 'group_name'}
     )
-    for phase in _GROUP_PHASE_ORDER:
+    for phase in _PHYSICS_PHASES:
         phase_items = resolved_group.phase_calls.get(phase, [])
         sub_lines = _generate_phase_subroutine(
             suite_name, group_name, phase, phase_items, ctrl_sig_entries,
