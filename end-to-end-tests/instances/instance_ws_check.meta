@@ -4,7 +4,7 @@
   dependencies =
 
 [ccpp-arg-table]
-  name = instance_ws_check_init
+  name = instance_ws_check_timestep_init
   type = scheme
 [instance]
   standard_name = instance_number

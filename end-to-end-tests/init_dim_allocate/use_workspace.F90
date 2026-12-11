@@ -1,6 +1,6 @@
 !>\file use_workspace.F90
-!! Second-group consumer of both lazy arrays.  Its init also fills
-!! consumer_field, which producer_group sizes and allocates.
+!! Second-group consumer of both lazy arrays: checksums in run, shape
+!! check in final.
 
 module use_workspace
 
@@ -9,46 +9,44 @@ module use_workspace
   implicit none
 
   private
-  public :: use_workspace_init, use_workspace_run
+  public :: use_workspace_run, use_workspace_final
 
 contains
-
-  !! \section arg_table_use_workspace_init Argument Table
-  !! \htmlinclude use_workspace_init.html
-  !!
-  subroutine use_workspace_init(consumer_field, errmsg, errflg)
-    real(kind=kind_phys), intent(out) :: consumer_field(:)
-    character(len=*),     intent(out) :: errmsg
-    integer,              intent(out) :: errflg
-
-    integer :: i
-
-    errmsg = ''
-    errflg = 0
-    do i = 1, size(consumer_field)
-      consumer_field(i) = real(100 + i, kind_phys)
-    end do
-  end subroutine use_workspace_init
 
   !! \section arg_table_use_workspace_run Argument Table
   !! \htmlinclude use_workspace_run.html
   !!
-  subroutine use_workspace_run(work_init, work_run, consumer_field, init_sum, run_sum, &
-      consumer_sum, errmsg, errflg)
-    real(kind=kind_phys), intent(in)  :: work_init(:)
+  subroutine use_workspace_run(work_ts, work_run, ts_sum, run_sum, errmsg, errflg)
+    real(kind=kind_phys), intent(in)  :: work_ts(:)
     real(kind=kind_phys), intent(in)  :: work_run(:,:)
-    real(kind=kind_phys), intent(in)  :: consumer_field(:)
-    real(kind=kind_phys), intent(out) :: init_sum
+    real(kind=kind_phys), intent(out) :: ts_sum
     real(kind=kind_phys), intent(out) :: run_sum
-    real(kind=kind_phys), intent(out) :: consumer_sum
     character(len=*),     intent(out) :: errmsg
     integer,              intent(out) :: errflg
 
     errmsg = ''
     errflg = 0
-    init_sum = sum(work_init)
+    ts_sum = sum(work_ts)
     run_sum = sum(work_run)
-    consumer_sum = sum(consumer_field)
   end subroutine use_workspace_run
+
+  !! \section arg_table_use_workspace_final Argument Table
+  !! \htmlinclude use_workspace_final.html
+  !!
+  subroutine use_workspace_final(nw, nlev, work_run, errmsg, errflg)
+    integer,              intent(in)  :: nw
+    integer,              intent(in)  :: nlev
+    real(kind=kind_phys), intent(in)  :: work_run(:,:)
+    character(len=*),     intent(out) :: errmsg
+    integer,              intent(out) :: errflg
+
+    errmsg = ''
+    errflg = 0
+    if (size(work_run, 1) /= nlev .or. size(work_run, 2) /= nw) then
+      write(errmsg, '(a,2(i0,a),2(i0,a))') 'use_workspace_final: shape ', &
+          size(work_run, 1), 'x', size(work_run, 2), ' expected ', nlev, 'x', nw, ''
+      errflg = 1
+    end if
+  end subroutine use_workspace_final
 
 end module use_workspace

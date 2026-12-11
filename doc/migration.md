@@ -227,25 +227,15 @@ you, **once**.  When depends on where its dimensions come from:
 - **Host variables, or values set in the `register` phase** — allocated
   in `suite_data_init_fields`, which runs at the very start of
   `<suite>_init`, before any `init` scheme.
-- **A value a scheme writes in the `init` phase** — allocated in the
-  `init` of the group that sizes it, right after the last write of the
-  dimension.  Every other use, in any phase or group, only checks that
-  it is allocated, and errors if that `init` has not run.  A physics
-  re-init (`ccpp_physics_final` then `ccpp_physics_init`) reallocates it
-  only if the size changed; it is freed only by `ccpp_final`.  This
-  requires:
-  - every `init`-phase write of the dimension comes *before* the first
-    `init`-phase use of the array (suite-level `<init>` first, then
-    groups and schemes in SDF order);
-  - all of the array's `init`-written dimensions are written by **one
-    group** (the suite-level `<init>` scheme doesn't count, as it runs
-    in `ccpp_init`).  The host may call the groups' `init` in any
-    order, so with two sizing groups neither could allocate it with a
-    final size;
-  - the array is not referenced in `register` or by the suite-level
-    `<init>`/`<final>` schemes.
-
-  capgen checks all of this and names the offending schemes if it fails.
+- **A value a scheme writes in the `init` phase** — allocated by the
+  suite cap at the start of `ccpp_physics_timestep_init` (and of
+  `ccpp_physics_final`, for a host that finalises without a timestep),
+  before any group runs.  It is reallocated there only if its size
+  changed, e.g. after a physics re-init (`ccpp_physics_final` then
+  `ccpp_physics_init`); it is freed only by `ccpp_final`.  So the array
+  may only be used from `timestep_init` on: capgen rejects a reference
+  in `register`, `init`, or the suite-level `<init>`/`<final>` schemes,
+  naming the scheme.
 
 When the size can change *after* init — the array is dimensioned by a
 quantity a scheme writes in `timestep_init` / `run` / `timestep_final` /

@@ -18,13 +18,6 @@
   dimensions = ()
   type = real
   kind = kind_phys
-[consumer_sum]
-  standard_name = consumer_filled_field_checksum
-  long_name = sum of consumer_filled_field
-  units = 1
-  dimensions = ()
-  type = real
-  kind = kind_phys
 [run_sum]
   standard_name = init_sized_run_field_checksum
   long_name = sum of init_sized_run_field

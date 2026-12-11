@@ -1,7 +1,8 @@
 !>\file fill_workspace.F90
-!! Produces two non-allocatable suite arrays sized in init (capgen allocates):
-!!   work_init -- produced later in the same init phase;
-!!   work_run  -- first used in run; also sized by a host dimension.
+!! Fills two non-allocatable suite arrays sized in init (capgen allocates
+!! them at the start of timestep_init):
+!!   work_ts  -- filled in timestep_init;
+!!   work_run -- filled in run; also sized by a host dimension.
 
 module fill_workspace
 
@@ -10,16 +11,16 @@ module fill_workspace
   implicit none
 
   private
-  public :: fill_workspace_init, fill_workspace_run
+  public :: fill_workspace_timestep_init, fill_workspace_run
 
 contains
 
-  !! \section arg_table_fill_workspace_init Argument Table
-  !! \htmlinclude fill_workspace_init.html
+  !! \section arg_table_fill_workspace_timestep_init Argument Table
+  !! \htmlinclude fill_workspace_timestep_init.html
   !!
-  subroutine fill_workspace_init(nw, work_init, errmsg, errflg)
+  subroutine fill_workspace_timestep_init(nw, work_ts, errmsg, errflg)
     integer,              intent(in)  :: nw
-    real(kind=kind_phys), intent(out) :: work_init(:)
+    real(kind=kind_phys), intent(out) :: work_ts(:)
     character(len=*),     intent(out) :: errmsg
     integer,              intent(out) :: errflg
 
@@ -27,16 +28,16 @@ contains
 
     errmsg = ''
     errflg = 0
-    if (size(work_init) /= nw) then
-      write(errmsg, '(a,i0,a,i0)') 'fill_workspace_init: size(work_init)=', &
-          size(work_init), ' expected ', nw
+    if (size(work_ts) /= nw) then
+      write(errmsg, '(a,i0,a,i0)') 'fill_workspace_timestep_init: size(work_ts)=', &
+          size(work_ts), ' expected ', nw
       errflg = 1
       return
     end if
     do i = 1, nw
-      work_init(i) = real(i, kind_phys)
+      work_ts(i) = real(i, kind_phys)
     end do
-  end subroutine fill_workspace_init
+  end subroutine fill_workspace_timestep_init
 
   !! \section arg_table_fill_workspace_run Argument Table
   !! \htmlinclude fill_workspace_run.html

@@ -4,7 +4,7 @@
   dependencies =
 
 [ccpp-arg-table]
-  name = fill_workspace_init
+  name = fill_workspace_timestep_init
   type = scheme
 [nw]
   standard_name = init_workspace_dimension
@@ -13,9 +13,9 @@
   dimensions = ()
   type = integer
   intent = in
-[work_init]
+[work_ts]
   standard_name = init_sized_field
-  long_name = suite-owned array sized and filled in the init phase
+  long_name = suite-owned array sized in init, filled in timestep_init
   units = 1
   dimensions = (init_workspace_dimension)
   type = real

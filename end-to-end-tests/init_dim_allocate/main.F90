@@ -4,7 +4,7 @@ program test_init_dim_allocate
 
   use ccpp_kinds, only: kind_phys
 
-  use data, only: init_sum, run_sum, consumer_sum
+  use data, only: init_sum, run_sum
 
   use test_host_ccpp_cap, only: ccpp_register, &
       ccpp_init, &
@@ -21,7 +21,7 @@ program test_init_dim_allocate
   character(len=512) :: errmsg
   integer :: errflg
   integer :: step, cycle_num
-  ! nw per physics init of producer_group (size_workspace); nlev = 3.
+  ! nw per physics init (size_workspace); nlev = 3.
   integer, parameter :: sizes(3) = [4, 5, 3]
   real(kind=kind_phys), parameter :: tol = 1.0e-6_kind_phys
 
@@ -32,38 +32,20 @@ program test_init_dim_allocate
   call ccpp_init(suite_name=trim(ccpp_suite), errmsg=errmsg, errflg=errflg)
   call check_err('ccpp_init', errflg, errmsg)
 
-  ! 1. Per-group init out of order: consumer_group's init uses
-  !    consumer_field before producer_group has sized it.  Must error.
-  call physics_init('consumer_group')
-  if (errflg == 0 .or. index(errmsg, "group 'producer_group'") == 0) then
-    write(error_unit, '(a,i0,2a)') 'Expected an out-of-order init error, got errflg=', &
-        errflg, ', errmsg=', trim(errmsg)
-    stop 1
-  end if
-  write(output_unit, '(2a)') 'PASS: out-of-order init rejected: ', trim(errmsg)
-
-  ! 2. Physics init/final cycles; each re-init sets a new size (grow, then
-  !    shrink), so the lazy arrays must be reallocated.  Cycle 3 is left
-  !    initialised for step 3.
+  ! 1. Physics init/final cycles; each re-init sets a new size (grow, then
+  !    shrink), so timestep_init must reallocate.  use_workspace_final
+  !    checks the shape in each final.
   do cycle_num = 1, size(sizes)
     call physics_init('all')
-    call check_err('ccpp_physics_init', errflg, errmsg)
-    ! Two steps: a re-allocation would lose arrays filled only at init.
     do step = 1, 2
       call check_step(sizes(cycle_num))
     end do
-    if (cycle_num < size(sizes)) then
-      call physics_final('all')
-    end if
+    call physics_final('all')
   end do
 
-  ! 3. Same-size re-init of producer_group only.  consumer_group is not
-  !    re-initialised, so consumer_field (filled in its init) must keep
-  !    its contents: no reallocation when the bounds are unchanged.
-  call physics_final('producer_group')
-  call physics_init('producer_group')
-  call check_err('ccpp_physics_init (producer_group)', errflg, errmsg)
-  call check_step(sizes(size(sizes)))
+  ! 2. Init then final with no timestep (nw = 6): physics final itself
+  !    must reallocate work_run before use_workspace_final checks it.
+  call physics_init('all')
   call physics_final('all')
 
   ! final_fields frees the lazy arrays.
@@ -78,6 +60,7 @@ contains
     character(len=*), intent(in) :: group
     call ccpp_physics_init(lb=1, ub=1, nthreads=1, nphys_threads=1, thread_num=1, &
         suite_name=trim(ccpp_suite), group_name=group, errmsg=errmsg, errflg=errflg)
+    call check_err('ccpp_physics_init (' // group // ')', errflg, errmsg)
   end subroutine physics_init
 
   subroutine physics_final(group)
@@ -90,14 +73,12 @@ contains
   ! One timestep over all groups; check the sums for workspace size nw.
   subroutine check_step(nw)
     integer, intent(in) :: nw
-    real(kind=kind_phys) :: expected_init, expected_run, expected_consumer
+    real(kind=kind_phys) :: expected_ts, expected_run
 
-    expected_init = real(nw * (nw + 1) / 2, kind_phys)
-    expected_run = 6.0_kind_phys * expected_init
-    expected_consumer = real(100 * nw, kind_phys) + expected_init
+    expected_ts = real(nw * (nw + 1) / 2, kind_phys)
+    expected_run = 6.0_kind_phys * expected_ts
     init_sum = -1.0_kind_phys
     run_sum = -1.0_kind_phys
-    consumer_sum = -1.0_kind_phys
 
     call ccpp_physics_timestep_init(lb=1, ub=1, nthreads=1, nphys_threads=1, thread_num=1, &
         suite_name=trim(ccpp_suite), group_name='all', errmsg=errmsg, errflg=errflg)
@@ -106,16 +87,14 @@ contains
         suite_name=trim(ccpp_suite), group_name='all', errmsg=errmsg, errflg=errflg)
     call check_err('ccpp_physics_run', errflg, errmsg)
 
-    if (abs(init_sum - expected_init) > tol .or. abs(run_sum - expected_run) > tol &
-        .or. abs(consumer_sum - expected_consumer) > tol) then
-      write(error_unit, '(a,i0,6(a,f0.3))') 'Error for nw=', nw, &
-          ': init_sum=', init_sum, ' expected ', expected_init, &
-          ', run_sum=', run_sum, ' expected ', expected_run, &
-          ', consumer_sum=', consumer_sum, ' expected ', expected_consumer
+    if (abs(init_sum - expected_ts) > tol .or. abs(run_sum - expected_run) > tol) then
+      write(error_unit, '(a,i0,4(a,f0.3))') 'Error for nw=', nw, &
+          ': ts_sum=', init_sum, ' expected ', expected_ts, &
+          ', run_sum=', run_sum, ' expected ', expected_run
       stop 1
     end if
-    write(output_unit, '(a,i0,3(a,f0.3))') 'PASS: nw=', nw, ': init_sum=', init_sum, &
-        ', run_sum=', run_sum, ', consumer_sum=', consumer_sum
+    write(output_unit, '(a,i0,2(a,f0.3))') 'PASS: nw=', nw, ': ts_sum=', init_sum, &
+        ', run_sum=', run_sum
 
     call ccpp_physics_timestep_final(lb=1, ub=1, nthreads=1, nphys_threads=1, thread_num=1, &
         suite_name=trim(ccpp_suite), group_name='all', errmsg=errmsg, errflg=errflg)

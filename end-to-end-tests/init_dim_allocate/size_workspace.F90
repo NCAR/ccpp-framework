@@ -1,7 +1,7 @@
 !>\file size_workspace.F90
 !! Sets the workspace dimension in INIT, after suite_data_init_fields, so
-!! arrays sized by it are allocated lazily by the group caps.  Each physics
-!! re-init sets a size (4, 5, 3, then 3 again) to test reallocation.
+!! arrays sized by it are allocated at the start of timestep_init.  Each
+!! physics init sets a size (4, 5, 3, then 6) to test reallocation.
 
 module size_workspace
 
@@ -20,7 +20,7 @@ contains
     character(len=*), intent(out) :: errmsg
     integer,          intent(out) :: errflg
 
-    integer, parameter :: sizes(4) = [4, 5, 3, 3]
+    integer, parameter :: sizes(4) = [4, 5, 3, 6]
     integer, save :: ncalls = 0
 
     errmsg = ''
