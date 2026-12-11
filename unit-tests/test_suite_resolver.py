@@ -3937,11 +3937,17 @@ class TestRegisterConstituentsSuiteCap(unittest.TestCase):
         self.assertIn('%items(0))', self.text)
 
     def test_buffer_append(self):
-        # Each scheme's returned array is appended to the per-instance slot.
-        self.assertIn(
-            '%items = [reg_consts_dynamic_constituents(inst_num)%items, scheme_consts]',
-            self.text,
-        )
+        # Each scheme's returned array is appended to the per-instance slot
+        # by moving the old entries aside and copying both sections, not by
+        # a self-referencing ``items = [items, scheme_consts]``, which NVHPC
+        # 25.9 and 26.1 miscompile (doc/capgen_v11_review.md).
+        slot = 'reg_consts_dynamic_constituents(inst_num)%items'
+        self.assertIn('call move_alloc({}, prev)'.format(slot), self.text)
+        self.assertIn('allocate({}(size(prev) + size(scheme_consts)))'.format(slot),
+                      self.text)
+        self.assertIn('{}(1:size(prev)) = prev'.format(slot), self.text)
+        self.assertIn('{}(size(prev)+1:) = scheme_consts'.format(slot), self.text)
+        self.assertNotIn('%items = [', self.text)
 
     def test_final_tears_down_per_suite_buffer(self):
         # The per-suite dynamic-constituent buffer is owned by the
