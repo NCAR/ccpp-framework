@@ -964,7 +964,10 @@ def _final_lines(
 
 # Physics phases that (re)allocate the lazy suite vars (sized in init)
 # before dispatching to the groups.  A group reaches run/timestep_final
-# only through its timestep_init, so these two cover every use.
+# only through its timestep_init, so these two cover every use.  final is
+# needed because a group may go from init straight to final (no
+# timestep), and after a re-init with a new size the array would
+# otherwise be stale; in a normal run the final block is a no-op.
 _LAZY_ALLOC_PHASES = ('timestep_init', 'final')
 
 

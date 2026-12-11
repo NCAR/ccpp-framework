@@ -1050,9 +1050,13 @@ class SuiteVar:
         Name of the scheme that first declared it (intent out).
     source_phase : str
     lazy_alloc : bool
-        Size is written in ``init``, so the suite cap allocates it at the
-        start of ``timestep_init`` and physics ``final`` instead of
-        ``suite_data_init_fields``.
+        A dimension is set by a scheme in ``init``, after
+        ``suite_data_init_fields`` has run, so that routine skips this var.
+        The suite cap (re)allocates it instead, at the start of
+        ``ccpp_physics_timestep_init`` and ``ccpp_physics_final``.  The
+        ``final`` allocation is for a host that calls physics ``final``
+        with no timestep since physics ``init`` (allowed by the group
+        state machine); otherwise it is a no-op.
     lazy_alloc_bounds : list of str
         Fortran bounds for that allocation, one per dimension.
     lazy_alloc_uses : dict
