@@ -3940,7 +3940,7 @@ class TestRegisterConstituentsSuiteCap(unittest.TestCase):
         # Each scheme's returned array is appended to the per-instance slot
         # by moving the old entries aside and copying both sections, not by
         # a self-referencing ``items = [items, scheme_consts]``, which NVHPC
-        # 25.9 and 26.1 miscompile (doc/capgen_v11_review.md).
+        # 25.9 and 26.1 miscompile.
         slot = 'reg_consts_dynamic_constituents(inst_num)%items'
         self.assertIn('call move_alloc({}, prev)'.format(slot), self.text)
         self.assertIn('allocate({}(size(prev) + size(scheme_consts)))'.format(slot),

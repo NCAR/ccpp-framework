@@ -563,10 +563,11 @@ def _register_lines(
         # and append its returned array to this instance's slot.  Start from
         # an empty slot and grow it by moving the old entries aside and
         # copying both sections; intrinsic assignment deep-copies each entry.
-        # Not ``items = [items, scheme_consts]``: NVHPC 25.9 and 26.1 corrupt
+        #
+        # Please note that the simpler ``items = [items, scheme_consts]`` won't
+        # work with some NVHPC compilers (25.9 and 26.1) because they corrupt
         # the deferred-length character components of the old entries in
-        # that self-referencing reallocating assignment
-        # (doc/capgen_v11_review.md, "The constituent append").
+        # that self-referencing reallocating assignment.
         lines.append(
             "{}! Pack each scheme's constituents (register run once each).".format(i2)
         )
