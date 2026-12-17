@@ -610,8 +610,13 @@ end if
 allocate(<suite>_dynamic_constituents(inst)%items(0))
 call <scheme1>_register(dyn_const=scheme_consts, ...)
 if (errflg /= 0) return
-<suite>_dynamic_constituents(inst)%items = &
-    [<suite>_dynamic_constituents(inst)%items, scheme_consts]
+block
+  type(ccpp_constituent_properties_t), allocatable :: prev(:)
+  call move_alloc(<suite>_dynamic_constituents(inst)%items, prev)
+  allocate(<suite>_dynamic_constituents(inst)%items(size(prev) + size(scheme_consts)))
+  <suite>_dynamic_constituents(inst)%items(1:size(prev)) = prev
+  <suite>_dynamic_constituents(inst)%items(size(prev)+1:) = scheme_consts
+end block
 deallocate(scheme_consts)
 ! ... one block like the above per constituent-registering scheme ...
 ```

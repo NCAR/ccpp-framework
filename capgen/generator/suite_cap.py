@@ -560,21 +560,31 @@ def _register_lines(
 
         # Single pass: call each constituent scheme's _register EXACTLY ONCE
         # and append its returned array to this instance's slot.  Start from
-        # an empty slot and grow it; intrinsic assignment of the constituent
-        # array constructor deep-copies each entry (same assignment the old
-        # copy loop used element-wise).
+        # an empty slot and grow it by moving the old entries aside and
+        # copying both sections; intrinsic assignment deep-copies each entry.
+        #
+        # Please note that the simpler ``items = [items, scheme_consts]`` won't
+        # work with some NVHPC compilers (25.9 and 26.1) because they corrupt
+        # the deferred-length character components of the old entries in
+        # that self-referencing reallocating assignment.
         lines.append(
             "{}! Pack each scheme's constituents (register run once each).".format(i2)
         )
         lines.append('{}allocate({}({})%items(0))'.format(i2, buf, inst_idx))
+        slot = '{}({})%items'.format(buf, inst_idx)
+        i3 = i2 + _INDENT
         for _gname, resolved_call in _register_calls(suite_res):
             if resolved_call.scheme_name in const_scheme_names:
                 _emit_register_call(resolved_call, i2, errflg_local, lines)
-                lines.append(
-                    '{0}{1}({2})%items = [{1}({2})%items, scheme_consts]'.format(
-                        i2, buf, inst_idx,
-                    )
-                )
+                lines.extend([
+                    '{}block'.format(i2),
+                    '{}type({}), allocatable :: prev(:)'.format(i3, _CONST_PROP_TYPE),
+                    '{}call move_alloc({}, prev)'.format(i3, slot),
+                    '{}allocate({}(size(prev) + size(scheme_consts)))'.format(i3, slot),
+                    '{}{}(1:size(prev)) = prev'.format(i3, slot),
+                    '{}{}(size(prev)+1:) = scheme_consts'.format(i3, slot),
+                    '{}end block'.format(i2),
+                ])
                 lines.append('{}deallocate(scheme_consts)'.format(i2))
         # auto-clone-constituents: reserve n_auto_clone trailing slots after
         # the scheme-registered entries, then instantiate into them.
