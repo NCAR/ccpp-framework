@@ -53,6 +53,7 @@ from generator.suite_resolver import (
     SuiteResolution,
     iter_phase_calls,
     iter_phase_subcycles,
+    _PHYSICS_PHASES,
 )
 from metadata.variable_resolver import HostVarEntry
 from generator.trace import (
@@ -65,7 +66,6 @@ from generator.suite_cap import (
     _schemes_with_register,
     _suite_ctrl_args_for_phase,
     _suite_extra_ctrl_entries_for_phase,
-    _PHYSICS_PHASES,
     _CONST_MOD,
     _CONST_DDT,
     _CONST_PROP_TYPE,
