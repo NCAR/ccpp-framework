@@ -1,0 +1,27 @@
+[ccpp-table-properties]
+  name = data
+  type = host
+  dependencies =
+[ccpp-arg-table]
+  name = data
+  type = host
+[nlev]
+  standard_name = vertical_layer_dimension
+  long_name = number of vertical layers
+  units = count
+  dimensions = ()
+  type = integer
+[init_sum]
+  standard_name = init_sized_field_checksum
+  long_name = sum of init_sized_field
+  units = 1
+  dimensions = ()
+  type = real
+  kind = kind_phys
+[run_sum]
+  standard_name = init_sized_run_field_checksum
+  long_name = sum of init_sized_run_field
+  units = 1
+  dimensions = ()
+  type = real
+  kind = kind_phys
