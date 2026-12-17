@@ -222,14 +222,25 @@ early-return paths for unset `intent(out)` args.
 A **suite-owned variable** (an interstitial: first written by a scheme
 with `intent=out`, then consumed by another) is stored as a component
 of the generated `ccpp_<suite>_data` DDT.  capgen allocates it for
-you — **once**, in `suite_data_init_fields`, which runs at the very
-start of `<suite>_init`.  That works only when every dimension is known
-that early, i.e. a **host variable** or a value set in the **`register`**
-phase.
+you, **once**.  When depends on where its dimensions come from:
 
-When the size is *not* known at init — the array is dimensioned by a
-quantity a scheme computes later (in `init` / `timestep_init` / `run`,
-e.g. a per-timestep daylight-column count) — the suite cannot size it.
+- **Host variables, or values set in the `register` phase** — allocated
+  in `suite_data_init_fields`, which runs at the very start of
+  `<suite>_init`, before any `init` scheme.
+- **A value a scheme writes in the `init` phase** — allocated by the
+  suite cap at the start of `ccpp_physics_timestep_init` (and of
+  `ccpp_physics_final`, for a host that finalises without a timestep),
+  before any group runs.  It is reallocated there only if its size
+  changed, e.g. after a physics re-init (`ccpp_physics_final` then
+  `ccpp_physics_init`); it is freed only by `ccpp_final`.  So the array
+  may only be used from `timestep_init` on: capgen rejects a reference
+  in `register`, `init`, or the suite-level `<init>`/`<final>` schemes,
+  naming the scheme.
+
+When the size can change *after* init — the array is dimensioned by a
+quantity a scheme writes in `timestep_init` / `run` / `timestep_final` /
+`final`, e.g. a per-timestep daylight-column count — the suite cannot
+size it.
 Such a variable must be declared **`allocatable`** and allocated by its
 **producing scheme**:
 
@@ -257,9 +268,9 @@ that value, **not** the host's `vertical_interface_dimension` nor
 
 **Generation-time guard.**  capgen rejects a *non*-`allocatable`
 suite-owned array whose dimension is written by a scheme in any phase
-after `register` — it would otherwise be allocated from uninitialized
-memory.  The error names the variable, the offending dimension, and the
-fix (declare it `allocatable`).  The check is sound but partial: it sees
+after `init` — it would otherwise be allocated with a size that later
+changes.  The error names the variable, the offending dimension, the
+scheme and phase that write it, and the fix (declare it `allocatable`).  The check is sound but partial: it sees
 only dimensions a *scheme* writes, not a host scalar the host driver
 re-computes each step — those remain the author's responsibility, and
 the rule "anything the scheme allocates must be `allocatable` in Fortran
